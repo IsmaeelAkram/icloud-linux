@@ -1127,12 +1127,9 @@ class ICloudSyncEngine:
             )
             return
 
-        should_replace = (
-            entry is None
-            or entry["remote_etag"] != meta["remote_etag"]
-            or entry["size"] != meta["size"]
-            or entry["mtime"] != meta["mtime"]
-        )
+        # Compare etags only: the stored size/mtime come from the local copy,
+        # which differs from remote metadata for macOS packages served as archives.
+        should_replace = entry is None or entry["remote_etag"] != meta["remote_etag"]
         hydrated = bool(entry and entry["hydrated"] and not should_replace)
         if should_replace:
             self._log_sync(
