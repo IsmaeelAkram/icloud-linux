@@ -640,6 +640,58 @@ class SyncEngineStartupTests(unittest.TestCase):
         entry = self.state.get_entry("/Obsidian")
         self.assertEqual(entry["hydrated"], 1)
 
+    def _hydrated_package_entry(self):
+        # A macOS package (.pxm, .pigment, .workflow) is served as an archive
+        # whose byte size differs from the size iCloud reports in metadata.
+        self.mirror.ensure_dir("/Pixelmator")
+        self.mirror.write_atomic_stream("/Pixelmator/Image.pxm", io.BytesIO(b"archive"), 100)
+        self.state.upsert_entry(
+            {
+                "path": "/Pixelmator/Image.pxm",
+                "type": "file",
+                "parent_path": "/Pixelmator",
+                "remote_drivewsid": "file-1",
+                "remote_etag": "152::151",
+                "size": 7,
+                "mtime": 100,
+                "hydrated": True,
+                "dirty": False,
+                "tombstone": False,
+                "synced_path": "/Pixelmator/Image.pxm",
+            }
+        )
+        return self.state.get_entry("/Pixelmator/Image.pxm")
+
+    def _remote_meta(self, etag, size, mtime):
+        return {
+            "path": "/Pixelmator/Image.pxm",
+            "type": "file",
+            "parent_path": "/Pixelmator",
+            "remote_drivewsid": "file-1",
+            "remote_etag": etag,
+            "size": size,
+            "mtime": mtime,
+        }
+
+    def test_refresh_keeps_hydrated_file_when_only_size_and_mtime_differ(self):
+        entry = self._hydrated_package_entry()
+        self.engine._schedule_download = Mock()
+
+        self.engine._refresh_clean_entry(entry, self._remote_meta("152::151", 35090292, 200))
+
+        self.engine._schedule_download.assert_not_called()
+        self.assertTrue(self.state.get_entry("/Pixelmator/Image.pxm")["hydrated"])
+        self.assertEqual(self.mirror.read("/Pixelmator/Image.pxm", 100, 0), b"archive")
+
+    def test_refresh_redownloads_file_when_etag_changes(self):
+        entry = self._hydrated_package_entry()
+        self.engine._schedule_download = Mock()
+
+        self.engine._refresh_clean_entry(entry, self._remote_meta("153::152", 35090292, 100))
+
+        self.engine._schedule_download.assert_called_once_with("/Pixelmator/Image.pxm")
+        self.assertFalse(self.state.get_entry("/Pixelmator/Image.pxm")["hydrated"])
+
     def test_ensure_local_file_streams_remote_content_in_chunks(self):
         self.state.upsert_entry(
             {
