@@ -717,6 +717,194 @@ class SyncEngineStartupTests(unittest.TestCase):
         self.assertEqual(upload_state["prefix"], b"hello")
 
 
+class RevalidateOnOpenTests(unittest.TestCase):
+    PATH = "/docs/a.txt"
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="icloud-linux-revalidate-test-")
+        self.mirror = LocalMirror(self.root)
+        self.state = SyncState(os.path.join(self.root, "state.sqlite3"))
+        self.api = Mock()
+        self.api.drive.root = Mock()
+        self.engine = ICloudSyncEngine(
+            self.api, self.mirror, self.state, Mock(), revalidate_on_open=True, revalidate_ttl_seconds=30
+        )
+        self.engine._schedule_download = Mock()
+        self.fs = ICloudFS.__new__(ICloudFS)
+        self.fs.logger = Mock()
+        self.fs.api = self.api
+        self.fs.mirror = self.mirror
+        self.fs.state = self.state
+        self.fs.sync_engine = self.engine
+
+        self.mirror.ensure_dir("/docs")
+        self.mirror.write(self.PATH, b"old", 0)
+        self.state.upsert_entry(
+            {
+                "path": "/docs",
+                "type": "folder",
+                "parent_path": "/",
+                "remote_drivewsid": "folder-1",
+                "hydrated": True,
+                "dirty": False,
+                "tombstone": False,
+                "synced_path": "/docs",
+            }
+        )
+        self.state.upsert_entry(
+            {
+                "path": self.PATH,
+                "type": "file",
+                "parent_path": "/docs",
+                "remote_drivewsid": "file-1",
+                "remote_docwsid": "doc-1",
+                "remote_etag": "etag-1",
+                "size": 3,
+                "mtime": 100,
+                "hydrated": True,
+                "dirty": False,
+                "tombstone": False,
+                "synced_path": self.PATH,
+            }
+        )
+
+    def tearDown(self):
+        self.engine.shutdown()
+        shutil.rmtree(self.root)
+
+    def _remote(self, etag="etag-1", size=3, mtime=100):
+        return {
+            "path": self.PATH,
+            "type": "file",
+            "parent_path": "/docs",
+            "remote_drivewsid": "file-1",
+            "remote_docwsid": "doc-1",
+            "remote_etag": etag,
+            "remote_zone": None,
+            "remote_shareid": None,
+            "size": size,
+            "mtime": mtime,
+        }
+
+    def _serve_download(self, content):
+        response = Mock()
+        response.raw = io.BytesIO(content)
+        node = Mock()
+        node.open.return_value = response
+        self.engine._node_from_entry = Mock(return_value=node)
+        return node
+
+    def test_changed_remote_file_is_redownloaded_before_open_returns(self):
+        self.engine._refresh_child_meta = Mock(return_value=self._remote(etag="etag-2", size=3, mtime=200))
+        self._serve_download(b"new")
+
+        self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
+
+        self.engine._refresh_child_meta.assert_called_once_with("/docs", "a.txt")
+        self.assertEqual(self.fs.read(self.PATH, 100, 0), b"new")
+        entry = self.state.get_entry(self.PATH)
+        self.assertTrue(entry["hydrated"])
+        self.assertEqual(entry["remote_etag"], "etag-2")
+
+    def test_unchanged_remote_file_is_not_downloaded(self):
+        self.engine._refresh_child_meta = Mock(return_value=self._remote())
+        node = self._serve_download(b"should not be used")
+
+        self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
+
+        node.open.assert_not_called()
+        self.assertEqual(self.fs.read(self.PATH, 100, 0), b"old")
+
+    def test_dirty_local_file_is_never_revalidated(self):
+        entry = self.state.get_entry(self.PATH)
+        self.state.upsert_entry({**entry, "dirty": True})
+        self.engine._refresh_child_meta = Mock(return_value=self._remote(etag="etag-2"))
+
+        self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
+
+        self.engine._refresh_child_meta.assert_not_called()
+        self.assertEqual(self.fs.read(self.PATH, 100, 0), b"old")
+
+    def test_metadata_failure_serves_cached_copy(self):
+        self.engine._refresh_child_meta = Mock(side_effect=RuntimeError("network down"))
+
+        self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
+
+        self.assertEqual(self.fs.read(self.PATH, 100, 0), b"old")
+        self.assertTrue(self.state.get_entry(self.PATH)["hydrated"])
+
+    def test_metadata_timeout_serves_cached_copy(self):
+        release = threading.Event()
+
+        def hang(*_args):
+            release.wait(5)
+            return self._remote(etag="etag-2")
+
+        self.engine.revalidate_timeout_seconds = 1
+        self.engine._refresh_child_meta = Mock(side_effect=hang)
+        try:
+            self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
+            self.assertEqual(self.fs.read(self.PATH, 100, 0), b"old")
+        finally:
+            release.set()
+
+    def test_download_failure_rolls_back_to_cached_copy(self):
+        self.engine._refresh_child_meta = Mock(return_value=self._remote(etag="etag-2", mtime=200))
+        node = Mock()
+        node.open.side_effect = RuntimeError("500")
+        self.engine._node_from_entry = Mock(return_value=node)
+
+        self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
+
+        entry = self.state.get_entry(self.PATH)
+        self.assertTrue(entry["hydrated"])
+        self.assertEqual(entry["remote_etag"], "etag-1")
+        self.assertEqual(self.fs.read(self.PATH, 100, 0), b"old")
+
+    def test_recent_check_is_not_repeated_within_ttl(self):
+        self.engine._refresh_child_meta = Mock(return_value=self._remote())
+
+        self.fs.open(self.PATH, os.O_RDONLY)
+        self.fs.open(self.PATH, os.O_RDONLY)
+
+        self.engine._refresh_child_meta.assert_called_once()
+
+    def test_remote_missing_file_is_left_for_crawl(self):
+        self.engine._refresh_child_meta = Mock(side_effect=KeyError("gone"))
+
+        self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
+
+        self.assertIsNotNone(self.state.get_entry(self.PATH))
+        self.assertEqual(self.fs.read(self.PATH, 100, 0), b"old")
+
+    def test_safe_saved_file_with_new_remote_id_is_redownloaded(self):
+        # Word and similar apps replace the document on save, so iCloud reports
+        # a new drivewsid at the same path.
+        replaced = self._remote(etag="etag-9", size=3, mtime=300)
+        replaced["remote_drivewsid"] = "file-2"
+        replaced["remote_docwsid"] = "doc-2"
+        self.engine._refresh_child_meta = Mock(return_value=replaced)
+        self._serve_download(b"wrd")
+
+        self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
+
+        self.assertEqual(self.fs.read(self.PATH, 100, 0), b"wrd")
+        entry = self.state.get_entry(self.PATH)
+        self.assertTrue(entry["hydrated"])
+        self.assertEqual(entry["remote_drivewsid"], "file-2")
+        self.assertEqual(entry["remote_docwsid"], "doc-2")
+
+    def test_disabled_by_default(self):
+        engine = ICloudSyncEngine(self.api, self.mirror, self.state, Mock())
+        engine._refresh_child_meta = Mock()
+        self.fs.sync_engine = engine
+        try:
+            self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
+            engine._refresh_child_meta.assert_not_called()
+        finally:
+            engine.shutdown()
+
+
 class ICloudFSPathPolicyTests(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="icloud-linux-test-")
