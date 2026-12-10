@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import Mock
 
-from driver import ICloudFS, ICloudSyncEngine, LocalMirror, SyncState
+from driver import ICloudFS, ICloudSyncEngine, LocalMirror, SyncState, is_desktop_trash_path, path_allowed
 from pyicloud.exceptions import PyiCloudAPIResponseException, PyiCloudFailedLoginException
 
 
@@ -903,6 +903,331 @@ class RevalidateOnOpenTests(unittest.TestCase):
             engine._refresh_child_meta.assert_not_called()
         finally:
             engine.shutdown()
+
+
+class LocalDesktopTrashTests(unittest.TestCase):
+    TRASH = "/.Trash-1000"
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="icloud-linux-trash-test-")
+        self.mirror = LocalMirror(self.root)
+        self.state = SyncState(os.path.join(self.root, "state.sqlite3"))
+        self.api = Mock()
+        self.api.drive.root = Mock()
+        self.engine = ICloudSyncEngine(self.api, self.mirror, self.state, Mock())
+        self.engine._schedule_download = Mock()
+        self.fs = ICloudFS.__new__(ICloudFS)
+        self.fs.logger = Mock()
+        self.fs.api = self.api
+        self.fs.mirror = self.mirror
+        self.fs.state = self.state
+        self.fs.sync_engine = self.engine
+        self.assertEqual(self.fs.mkdir(self.TRASH, 0o700), 0)
+        self.assertEqual(self.fs.mkdir(self.TRASH + "/files", 0o700), 0)
+        self.assertEqual(self.fs.mkdir(self.TRASH + "/info", 0o700), 0)
+
+    def tearDown(self):
+        self.engine.shutdown()
+        shutil.rmtree(self.root)
+
+    def _add_entry(self, path, entry_type="file", content=b"data", remote=True, hydrated=True, dirty=False, synced_path=None):
+        if entry_type == "folder":
+            self.mirror.ensure_dir(path)
+        elif hydrated:
+            self.mirror.write(path, content, 0)
+        else:
+            self.mirror.materialize_placeholder(path, len(content), 1)
+        self.state.upsert_entry(
+            {
+                "path": path,
+                "type": entry_type,
+                "parent_path": os.path.dirname(path) or "/",
+                "remote_drivewsid": f"remote-{path}" if remote else None,
+                "remote_docwsid": f"doc-{path}" if remote else None,
+                "remote_etag": "etag" if remote else None,
+                "size": 0 if entry_type == "folder" else len(content),
+                "mtime": 1,
+                "hydrated": hydrated or entry_type == "folder",
+                "dirty": dirty,
+                "tombstone": False,
+                "synced_path": synced_path or (path if remote else None),
+            }
+        )
+
+    def _pending_ops(self):
+        return [tuple(row) for row in self.state.conn.execute("SELECT op, path FROM pending_ops").fetchall()]
+
+    def _trash_entries(self):
+        return [e["path"] for e in self.state.list_entries() if is_desktop_trash_path(e["path"])]
+
+    # -- detection ---------------------------------------------------------
+
+    def test_trash_detection_matches_any_uid(self):
+        for path in ("/.Trash", "/.Trash/1000/files/a", "/.Trash-1000", "/.Trash-501/info/x", "/.Trash-1001", "/.Trash-65534/files"):
+            self.assertTrue(is_desktop_trash_path(path), path)
+        for path in ("/", "/docs", "/docs/.Trash-1000", "/docs/.Trash", "/.Trashy", "/Trash-1000", "/.trash-1000"):
+            self.assertFalse(is_desktop_trash_path(path), path)
+
+    def test_trash_paths_never_sync(self):
+        self.assertFalse(path_allowed("/.Trash-1000/files/a.txt", None, []))
+        self.assertTrue(path_allowed("/docs/a.txt", None, []))
+
+    # -- local-only behaviour --------------------------------------------
+
+    def test_trash_dirs_are_local_only(self):
+        self.assertTrue(self.mirror.is_dir(self.TRASH + "/files"))
+        self.assertEqual(self._trash_entries(), [])
+        self.assertEqual(self._pending_ops(), [])
+        attrs = self.fs.getattr(self.TRASH)
+        self.assertTrue(stat.S_ISDIR(attrs.st_mode))
+        self.assertEqual(stat.S_IMODE(attrs.st_mode), 0o700)
+
+    def test_trashinfo_files_are_written_locally(self):
+        info = self.TRASH + "/info/a.txt.trashinfo"
+        self.assertEqual(self.fs.create(info, 0o600), 0)
+        self.assertEqual(self.fs.write(info, b"[Trash Info]", 0), len(b"[Trash Info]"))
+        self.assertEqual(self.fs.read(info, 100, 0), b"[Trash Info]")
+        self.assertEqual(self._trash_entries(), [])
+        self.assertEqual(self._pending_ops(), [])
+
+    def test_trash_works_for_other_uids(self):
+        self.assertEqual(self.fs.mkdir("/.Trash-501", 0o700), 0)
+        self.assertEqual(self.fs.mkdir("/.Trash-501/files", 0o700), 0)
+        self._add_entry("/a.txt")
+        self.assertEqual(self.fs.rename("/a.txt", "/.Trash-501/files/a.txt"), 0)
+        self.assertTrue(self.state.get_entry("/a.txt")["tombstone"])
+
+    # -- moving into trash = delete from iCloud --------------------------
+
+    def test_trashing_synced_file_keeps_local_copy_and_deletes_remotely(self):
+        self._add_entry("/docs", "folder")
+        self._add_entry("/docs/a.txt", content=b"hello")
+
+        self.assertEqual(self.fs.rename("/docs/a.txt", self.TRASH + "/files/a.txt"), 0)
+
+        self.assertFalse(self.mirror.exists("/docs/a.txt"))
+        self.assertEqual(self.fs.read(self.TRASH + "/files/a.txt", 100, 0), b"hello")
+        entry = self.state.get_entry("/docs/a.txt")
+        self.assertTrue(entry["tombstone"])
+        self.assertIn(("delete", "/docs/a.txt"), self._pending_ops())
+        self.assertEqual(self._trash_entries(), [])
+
+    def test_remote_delete_goes_to_icloud_recently_deleted(self):
+        self._add_entry("/a.txt")
+        self.fs.rename("/a.txt", self.TRASH + "/files/a.txt")
+        node = Mock()
+        self.engine._node_from_entry = Mock(return_value=node)
+
+        self.engine.sync_dirty_entries()
+
+        node.move_to_trash.assert_called_once_with()
+        node.delete.assert_not_called()
+        self.assertIsNone(self.state.get_entry("/a.txt"))
+        self.assertTrue(self.mirror.exists(self.TRASH + "/files/a.txt"))
+
+    def test_rm_also_goes_to_icloud_recently_deleted(self):
+        self._add_entry("/a.txt")
+        self.assertEqual(self.fs.unlink("/a.txt"), 0)
+        node = Mock()
+        self.engine._node_from_entry = Mock(return_value=node)
+
+        self.engine.sync_dirty_entries()
+
+        node.move_to_trash.assert_called_once_with()
+        node.delete.assert_not_called()
+
+    def test_failed_remote_trash_is_retried_not_dropped(self):
+        self._add_entry("/a.txt")
+        self.fs.unlink("/a.txt")
+        node = Mock()
+        node.move_to_trash.side_effect = RuntimeError("500")
+        self.engine._node_from_entry = Mock(return_value=node)
+
+        self.engine.sync_dirty_entries()
+
+        self.assertTrue(self.state.get_entry("/a.txt")["tombstone"])
+
+    def test_trashing_remote_only_file_downloads_it_first(self):
+        self._add_entry("/a.txt", content=b"remote", hydrated=False)
+
+        def hydrate(path):
+            self.mirror.write(path, b"remote", 0)
+            self.state.upsert_entry({**self.state.get_entry(path), "hydrated": True})
+
+        self.engine.ensure_local_file = Mock(side_effect=hydrate)
+
+        self.assertEqual(self.fs.rename("/a.txt", self.TRASH + "/files/a.txt"), 0)
+
+        self.engine.ensure_local_file.assert_called_once_with("/a.txt")
+        self.assertEqual(self.fs.read(self.TRASH + "/files/a.txt", 100, 0), b"remote")
+
+    def test_trash_fails_safely_if_download_fails(self):
+        self._add_entry("/a.txt", hydrated=False)
+        self.engine.ensure_local_file = Mock(side_effect=RuntimeError("421"))
+
+        self.assertEqual(self.fs.rename("/a.txt", self.TRASH + "/files/a.txt"), -errno.EIO)
+
+        entry = self.state.get_entry("/a.txt")
+        self.assertFalse(entry["tombstone"])
+        self.assertTrue(self.mirror.exists("/a.txt"))
+
+    def test_trashing_never_uploaded_file_needs_no_remote_delete(self):
+        self._add_entry("/new.txt", remote=False, dirty=True)
+
+        self.assertEqual(self.fs.rename("/new.txt", self.TRASH + "/files/new.txt"), 0)
+
+        self.assertIsNone(self.state.get_entry("/new.txt"))
+        self.assertNotIn(("delete", "/new.txt"), self._pending_ops())
+
+    def test_trashing_folder_sends_one_remote_delete(self):
+        self._add_entry("/proj", "folder")
+        self._add_entry("/proj/a.txt")
+        self._add_entry("/proj/sub", "folder")
+        self._add_entry("/proj/sub/b.txt")
+
+        self.assertEqual(self.fs.rename("/proj", self.TRASH + "/files/proj"), 0)
+
+        tombstones = [e["path"] for e in self.state.list_entries() if e["tombstone"]]
+        self.assertEqual(tombstones, ["/proj"])
+        self.assertIsNone(self.state.get_entry("/proj/a.txt"))
+        self.assertTrue(self.mirror.exists(self.TRASH + "/files/proj/sub/b.txt"))
+
+    def test_trashing_folder_also_trashes_unsynced_move_in(self):
+        # /proj/moved.txt was moved in from /elsewhere but the move has not synced,
+        # so iCloud still has it at /elsewhere/moved.txt.
+        self._add_entry("/proj", "folder")
+        self._add_entry("/proj/moved.txt", synced_path="/elsewhere/moved.txt")
+
+        self.assertEqual(self.fs.rename("/proj", self.TRASH + "/files/proj"), 0)
+
+        tombstones = sorted(e["path"] for e in self.state.list_entries() if e["tombstone"])
+        self.assertEqual(tombstones, ["/proj", "/proj/moved.txt"])
+
+    # -- restoring out of trash = upload as new ---------------------------
+
+    def test_restoring_file_uploads_it_as_new(self):
+        self._add_entry("/a.txt", content=b"hello")
+        self.fs.rename("/a.txt", self.TRASH + "/files/a.txt")
+        self.state.remove_entry("/a.txt")  # remote delete already synced
+
+        self.assertEqual(self.fs.rename(self.TRASH + "/files/a.txt", "/a.txt"), 0)
+
+        entry = self.state.get_entry("/a.txt")
+        self.assertTrue(entry["dirty"])
+        self.assertIsNone(entry["remote_drivewsid"])
+        self.assertEqual(self.fs.read("/a.txt", 100, 0), b"hello")
+        self.assertIn(("create", "/a.txt"), self._pending_ops())
+
+    def test_quick_undo_cancels_pending_remote_delete(self):
+        self._add_entry("/a.txt", content=b"hello")
+        self.fs.rename("/a.txt", self.TRASH + "/files/a.txt")
+
+        self.assertEqual(self.fs.rename(self.TRASH + "/files/a.txt", "/a.txt"), 0)
+
+        # Undo before the delete reached iCloud: the delete is cancelled and the
+        # file stays the same iCloud item.
+        entry = self.state.get_entry("/a.txt")
+        self.assertFalse(entry["tombstone"])
+        self.assertTrue(entry["dirty"])
+        self.assertEqual(entry["remote_drivewsid"], "remote-/a.txt")
+        self.assertEqual(self.fs.read("/a.txt", 100, 0), b"hello")
+        node = Mock()
+        self.engine._node_from_entry = Mock(return_value=node)
+        self.engine._sync_tombstone = Mock()
+        self.engine.sync_dirty_entries()
+        self.engine._sync_tombstone.assert_not_called()
+
+    def test_restoring_folder_tracks_every_child(self):
+        self._add_entry("/proj", "folder")
+        self._add_entry("/proj/sub", "folder")
+        self._add_entry("/proj/sub/b.txt", content=b"bb")
+        self.fs.rename("/proj", self.TRASH + "/files/proj")
+        self.state.remove_entry("/proj")
+
+        self.assertEqual(self.fs.rename(self.TRASH + "/files/proj", "/proj"), 0)
+
+        for path, kind in (("/proj", "folder"), ("/proj/sub", "folder"), ("/proj/sub/b.txt", "file")):
+            entry = self.state.get_entry(path)
+            self.assertEqual(entry["type"], kind, path)
+            self.assertTrue(entry["dirty"], path)
+            self.assertIsNone(entry["remote_drivewsid"], path)
+
+    # -- emptying trash ----------------------------------------------------
+
+    def test_emptying_trash_is_purely_local(self):
+        self._add_entry("/a.txt")
+        self.fs.rename("/a.txt", self.TRASH + "/files/a.txt")
+        ops_before = self._pending_ops()
+
+        self.assertEqual(self.fs.unlink(self.TRASH + "/files/a.txt"), 0)
+
+        self.assertFalse(self.mirror.exists(self.TRASH + "/files/a.txt"))
+        self.assertEqual(self._pending_ops(), ops_before)
+
+    # -- iCloud side / upgrades -------------------------------------------
+
+    def test_crawl_ignores_remote_trash_folder(self):
+        trash = Mock()
+        trash.name = ".Trash-1000"
+        trash.data = {"type": "FOLDER", "drivewsid": "trash-1", "docwsid": "t", "etag": "e", "zone": "z", "dateModified": "2026-04-06T00:00:00Z"}
+        docs = Mock()
+        docs.name = "docs"
+        docs.data = {"type": "FOLDER", "drivewsid": "docs-1", "docwsid": "d", "etag": "e", "zone": "z", "dateModified": "2026-04-06T00:00:00Z"}
+        docs.get_children.return_value = []
+        root = Mock()
+        root.get_children.return_value = [trash, docs]
+        self.engine.api.drive.root = root
+
+        snapshot = self.engine._crawl_remote_snapshot()
+
+        self.assertIn("docs-1", snapshot)
+        self.assertNotIn("trash-1", snapshot)
+        trash.get_children.assert_not_called()
+
+    def test_upgrade_stops_syncing_old_trash_entries_but_keeps_files(self):
+        old = self.TRASH + "/files/old.txt"
+        self.mirror.write(old, b"keep", 0)
+        self.state.upsert_entry(
+            {
+                "path": old,
+                "type": "file",
+                "parent_path": self.TRASH + "/files",
+                "remote_drivewsid": None,
+                "size": 4,
+                "mtime": 1,
+                "hydrated": True,
+                "dirty": True,
+                "tombstone": False,
+                "synced_path": None,
+            }
+        )
+
+        self.engine._forget_desktop_trash_entries()
+
+        self.assertIsNone(self.state.get_entry(old))
+        self.assertEqual(self.mirror.read(old, 100, 0), b"keep")
+
+    def test_remote_snapshot_never_removes_local_trash(self):
+        old = self.TRASH + "/files/old.txt"
+        self.mirror.write(old, b"keep", 0)
+        self.state.upsert_entry(
+            {
+                "path": old,
+                "type": "file",
+                "parent_path": self.TRASH + "/files",
+                "remote_drivewsid": "gone-remotely",
+                "size": 4,
+                "mtime": 1,
+                "hydrated": True,
+                "dirty": False,
+                "tombstone": False,
+                "synced_path": old,
+            }
+        )
+
+        self.engine._apply_remote_snapshot({})
+
+        self.assertTrue(self.mirror.exists(old))
 
 
 class ICloudFSPathPolicyTests(unittest.TestCase):

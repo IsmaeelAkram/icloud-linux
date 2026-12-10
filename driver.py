@@ -57,9 +57,30 @@ def normalize_icloud_paths(paths):
     return [normalize_icloud_path(path) for path in paths]
 
 
+def is_desktop_trash_path(path):
+    """Return True for a freedesktop.org trash directory at the mount root.
+
+    Linux file managers (GNOME Files, Dolphin, Thunar, ...) trash files on a
+    mounted filesystem by moving them into ``$topdir/.Trash/$uid`` or
+    ``$topdir/.Trash-$uid``. Any uid is matched; nothing is hard-coded.
+
+    These directories are kept local-only: they live in the local mirror,
+    are never uploaded, and are ignored when crawling iCloud. Moving a file
+    into one counts as deleting it from iCloud Drive.
+    """
+    parts = normalize_icloud_path(path).split("/")
+    if len(parts) < 2:
+        return False
+    top = parts[1]
+    return top == ".Trash" or top.startswith(".Trash-")
+
+
 def path_allowed(path, sync_paths, exclude_paths):
     """Return whether a path is within the configured synchronization boundary."""
     path = normalize_icloud_path(path)
+
+    if is_desktop_trash_path(path):
+        return False
 
     for prefix in exclude_paths:
         if prefix == "/" or path == prefix or path.startswith(prefix + "/"):
@@ -850,7 +871,24 @@ class ICloudSyncEngine:
         snapshot = self._crawl_remote_snapshot()
         self._apply_remote_snapshot(snapshot, crawl_started_at=crawl_started_at)
 
+    def _forget_desktop_trash_entries(self):
+        """Stop tracking anything under a root desktop trash dir.
+
+        Older versions synced ``/.Trash-<uid>`` like any other folder. Those
+        entries are dropped from the sync state (so they stop uploading); the
+        local files stay in place as the local trash. A copy already uploaded
+        to iCloud is left there untouched.
+        """
+        forgotten = 0
+        for entry in self.state.list_entries():
+            if is_desktop_trash_path(entry["path"]):
+                self.state.remove_entry(entry["path"])
+                forgotten += 1
+        if forgotten:
+            self.logger.info("Stopped syncing %s entries under local desktop trash", forgotten)
+
     def _reconcile_persistent_cache(self):
+        self._forget_desktop_trash_entries()
         entries = self.state.list_entries()
         missing_files = 0
         recreated_dirs = 0
@@ -1109,6 +1147,9 @@ class ICloudSyncEngine:
 
             for child in children:
                 child_path = "/" + child.name if path == "/" else path.rstrip("/") + "/" + child.name
+                if is_desktop_trash_path(child_path):
+                    # Local-only desktop trash; never mirrored from iCloud.
+                    continue
                 meta = self._node_to_meta(child, child_path)
                 snapshot[meta["remote_drivewsid"]] = meta
                 if self._is_directory_type(meta["type"]):
@@ -1171,6 +1212,8 @@ class ICloudSyncEngine:
         for entry in self.state.list_entries():
             remote_id = entry["remote_drivewsid"]
             if not remote_id or remote_id in remote_ids:
+                continue
+            if is_desktop_trash_path(entry["path"]):
                 continue
             if entry["dirty"]:
                 self.logger.warning("Remote deleted dirty path %s; keeping local copy for upload", entry["path"])
@@ -1482,9 +1525,12 @@ class ICloudSyncEngine:
         if entry["remote_drivewsid"]:
             try:
                 node = self._node_from_entry(entry)
-                node.delete()
+                # Move to iCloud Drive's "Recently Deleted" (recoverable for
+                # ~30 days, like deleting on a Mac or iCloud.com) rather than
+                # deleting permanently.
+                node.move_to_trash()
             except Exception as exc:
-                self.logger.error("Failed deleting remote path %s: %s", entry["path"], exc)
+                self.logger.error("Failed moving remote path %s to iCloud trash: %s", entry["path"], exc)
                 return
         self.state.remove_subtree(entry["path"])
         self._log_sync("delete-complete", path=entry["path"])
@@ -1720,6 +1766,152 @@ class ICloudFS(Fuse):
             return
         self.logger.log(level, "file-op %s", op)
 
+    # -- Local-only desktop trash (/.Trash, /.Trash-<uid>) -------------------
+    #
+    # File managers trash files by renaming them into these directories. They
+    # are served purely from the local mirror: nothing in them is tracked or
+    # uploaded. Renaming a synced file *into* trash deletes it from iCloud
+    # Drive (moved to iCloud's Recently Deleted); renaming *out of* trash
+    # (restore) uploads it again as a new file.
+
+    def _local_only_errno(self, operation, path, func):
+        try:
+            result = func()
+            self._log_file_op(operation, path, level=logging.DEBUG, local_only=True)
+            return 0 if result is None else result
+        except OSError as exc:
+            return -(exc.errno or errno.EIO)
+        except Exception as exc:
+            self.logger.error("Error in local-only %s for %s: %s", operation, path, exc)
+            return -errno.EIO
+
+    def _move_into_local_trash(self, oldpath, newpath):
+        if not self._is_authenticated():
+            return -errno.EACCES
+        if not self._mutation_allowed("unlink", oldpath):
+            return -errno.EACCES
+        entry = self.state.get_entry(oldpath)
+        if not entry:
+            return -errno.ENOENT
+
+        subtree = self.state._fetch_subtree(normalize_icloud_path(oldpath))
+        # The local trash must hold real bytes so a restore never uploads an
+        # empty placeholder. Download anything that is still remote-only.
+        for item in subtree:
+            if (
+                item["type"] == "file"
+                and not item["tombstone"]
+                and not item["hydrated"]
+                and not item["dirty"]
+                and item["remote_drivewsid"]
+            ):
+                try:
+                    self.sync_engine.ensure_local_file(item["path"])
+                except Exception as exc:
+                    self.logger.error("Failed downloading %s before trashing: %s", item["path"], exc)
+                    return -errno.EIO
+
+        root_remote_path = entry.get("synced_path") or entry["path"]
+        tombstones = []
+        if entry["remote_drivewsid"]:
+            tombstones.append(entry)
+        for item in subtree[1:]:
+            # Children normally go to iCloud's trash with their parent folder.
+            # A child moved in from elsewhere whose move has not synced yet
+            # still lives at its old remote location, so trash it separately.
+            item_remote_path = item.get("synced_path") or item["path"]
+            inside_root = item_remote_path == root_remote_path or item_remote_path.startswith(
+                root_remote_path.rstrip("/") + "/"
+            )
+            if item["remote_drivewsid"] and not inside_root:
+                tombstones.append(item)
+
+        try:
+            if self.mirror.exists(newpath):
+                self.mirror.remove_tree(newpath)
+            self.mirror.rename_path(oldpath, newpath)
+            self.state.remove_subtree(normalize_icloud_path(oldpath))
+            for item in tombstones:
+                self.state.upsert_entry({**item, "tombstone": True, "dirty": True})
+                self.state.queue_op("delete", item["path"])
+            self._log_file_op("trash", oldpath, target_path=newpath, remote_deletes=len(tombstones))
+            return 0
+        except Exception as exc:
+            self.logger.error("Error moving %s to local trash %s: %s", oldpath, newpath, exc)
+            return -errno.EIO
+
+    def _restore_from_local_trash(self, oldpath, newpath):
+        if not self._is_authenticated():
+            return -errno.EACCES
+        if not self._mutation_allowed("create", newpath):
+            return -errno.EACCES
+        if not self.mirror.exists(oldpath):
+            return -errno.ENOENT
+        try:
+            if self.mirror.exists(newpath):
+                self.mirror.remove_tree(newpath)
+                existing = self.state.get_entry(newpath)
+                if existing:
+                    if existing["remote_drivewsid"]:
+                        self.state.mark_tombstone(newpath)
+                    else:
+                        self.state.remove_subtree(newpath)
+            self.mirror.rename_path(oldpath, newpath)
+
+            restored = []
+            root_local = self.mirror.local_path(newpath)
+            if os.path.isdir(root_local):
+                for dirpath, dirnames, filenames in os.walk(root_local):
+                    dirnames.sort()
+                    rel = os.path.relpath(dirpath, root_local)
+                    icloud_dir = newpath if rel == "." else normalize_icloud_path(newpath + "/" + rel)
+                    restored.append((icloud_dir, "folder"))
+                    for name in sorted(filenames):
+                        restored.append((normalize_icloud_path(icloud_dir + "/" + name), "file"))
+            else:
+                restored.append((normalize_icloud_path(newpath), "file"))
+
+            for path, entry_type in restored:
+                stats = self.mirror.stat_local(path)
+                existing = self.state.get_entry(path)
+                if existing and existing["tombstone"] and existing["type"] == entry_type:
+                    # Restored before the remote delete synced (undo): cancel
+                    # the delete and treat the restored bytes as an update to
+                    # the same iCloud item.
+                    self.state.upsert_entry(
+                        {
+                            **existing,
+                            "tombstone": False,
+                            "dirty": True,
+                            "hydrated": True,
+                            "size": 0 if entry_type == "folder" else stats.st_size,
+                            "mtime": int(stats.st_mtime),
+                            "local_sha256": None if entry_type == "folder" else self.mirror.file_sha256(path),
+                        }
+                    )
+                    self.state.queue_op("update", path)
+                    continue
+                self.state.upsert_entry(
+                    {
+                        "path": path,
+                        "type": entry_type,
+                        "parent_path": os.path.dirname(path) or "/",
+                        "size": 0 if entry_type == "folder" else stats.st_size,
+                        "mtime": int(stats.st_mtime),
+                        "hydrated": True,
+                        "dirty": True,
+                        "tombstone": False,
+                        "local_sha256": None if entry_type == "folder" else self.mirror.file_sha256(path),
+                        "synced_path": None,
+                    }
+                )
+                self.state.queue_op("mkdir" if entry_type == "folder" else "create", path)
+            self._log_file_op("restore", oldpath, target_path=newpath, entries=len(restored))
+            return 0
+        except Exception as exc:
+            self.logger.error("Error restoring %s from local trash to %s: %s", oldpath, newpath, exc)
+            return -errno.EIO
+
     def _mutation_allowed(self, operation, *paths):
         if self.sync_engine is None:
             self._log_file_op(
@@ -1907,7 +2099,7 @@ class ICloudFS(Fuse):
                 attrs.st_ctime = entry["mtime"]
             return attrs
 
-        if entry and not entry["tombstone"]:
+        if entry and not entry["tombstone"] and not is_desktop_trash_path(path):
             is_directory = self._is_directory_type(entry["type"])
             attrs.st_mode = (stat.S_IFDIR | 0o755) if is_directory else (stat.S_IFREG | 0o644)
             attrs.st_nlink = 2 if is_directory else 1
@@ -1932,6 +2124,14 @@ class ICloudFS(Fuse):
 
     def open(self, path, flags):
         self._log_file_op("open", path, level=logging.DEBUG, flags=flags)
+        if is_desktop_trash_path(path):
+            if not self.mirror.exists(path):
+                if not flags & os.O_CREAT:
+                    return -errno.ENOENT
+                return self._local_only_errno("create", path, lambda: self.mirror.create_file(path))
+            if flags & os.O_TRUNC:
+                return self._local_only_errno("truncate", path, lambda: self.mirror.truncate(path, 0))
+            return 0
         if flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC):
             if not self._is_authenticated() or not self._mutation_allowed("open", path):
                 return -errno.EACCES
@@ -1971,6 +2171,8 @@ class ICloudFS(Fuse):
         return 0
 
     def create(self, path, mode, flags=None):
+        if is_desktop_trash_path(path):
+            return self._local_only_errno("create", path, lambda: self.mirror.create_file(path))
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("create", path):
@@ -1999,6 +2201,11 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def read(self, path, size, offset):
+        if is_desktop_trash_path(path):
+            try:
+                return self.mirror.read(path, size, offset)
+            except OSError as exc:
+                return -(exc.errno or errno.EIO)
         entry = self.state.get_entry(path)
         if not entry or entry["type"] != "file" or entry["tombstone"]:
             return -errno.ENOENT
@@ -2019,6 +2226,11 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def write(self, path, buf, offset):
+        if is_desktop_trash_path(path):
+            try:
+                return self.mirror.write(path, buf, offset)
+            except OSError as exc:
+                return -(exc.errno or errno.EIO)
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("write", path):
@@ -2066,6 +2278,11 @@ class ICloudFS(Fuse):
         return 0
 
     def mkdir(self, path, mode):
+        if is_desktop_trash_path(path):
+            def make():
+                self.mirror.ensure_dir(path)
+                os.chmod(self.mirror.local_path(path), mode & 0o7777)
+            return self._local_only_errno("mkdir", path, make)
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("mkdir", path):
@@ -2094,6 +2311,8 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def rmdir(self, path):
+        if is_desktop_trash_path(path):
+            return self._local_only_errno("rmdir", path, lambda: self.mirror.remove_dir(path))
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("rmdir", path):
@@ -2118,6 +2337,8 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def unlink(self, path):
+        if is_desktop_trash_path(path):
+            return self._local_only_errno("unlink", path, lambda: self.mirror.remove_file(path))
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("unlink", path):
@@ -2143,6 +2364,17 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def rename(self, oldpath, newpath):
+        old_local, new_local = is_desktop_trash_path(oldpath), is_desktop_trash_path(newpath)
+        if old_local and new_local:
+            def move():
+                if self.mirror.exists(newpath):
+                    self.mirror.remove_tree(newpath)
+                self.mirror.rename_path(oldpath, newpath)
+            return self._local_only_errno("rename", oldpath, move)
+        if new_local:
+            return self._move_into_local_trash(oldpath, newpath)
+        if old_local:
+            return self._restore_from_local_trash(oldpath, newpath)
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("rename", oldpath, newpath):
@@ -2184,6 +2416,8 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def truncate(self, path, length):
+        if is_desktop_trash_path(path):
+            return self._local_only_errno("truncate", path, lambda: self.mirror.truncate(path, length))
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("truncate", path):
@@ -2230,6 +2464,11 @@ class ICloudFS(Fuse):
         return self.create(path, mode)
 
     def utime(self, path, times):
+        if is_desktop_trash_path(path):
+            if not self.mirror.exists(path):
+                return -errno.ENOENT
+            atime, mtime = times if times else (time.time(), time.time())
+            return self._local_only_errno("utime", path, lambda: self.mirror.set_mtime(path, int(mtime)))
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("utime", path):
@@ -2250,6 +2489,12 @@ class ICloudFS(Fuse):
 
     def chmod(self, path, mode):
         """Accept Unix mode updates that iCloud Drive cannot persist."""
+        if is_desktop_trash_path(path):
+            if not self.mirror.exists(path):
+                return -errno.ENOENT
+            return self._local_only_errno(
+                "chmod", path, lambda: os.chmod(self.mirror.local_path(path), mode & 0o7777)
+            )
         if self.state is None or self.state.get_entry(path) is None:
             return -errno.ENOENT
         self._log_file_op("chmod", path, mode=oct(mode), ignored=True)
@@ -2257,6 +2502,8 @@ class ICloudFS(Fuse):
 
     def chown(self, path, uid, gid):
         """Accept Unix ownership updates that iCloud Drive cannot persist."""
+        if is_desktop_trash_path(path):
+            return 0 if self.mirror.exists(path) else -errno.ENOENT
         if self.state is None or self.state.get_entry(path) is None:
             return -errno.ENOENT
         self._log_file_op("chown", path, uid=uid, gid=gid, ignored=True)
