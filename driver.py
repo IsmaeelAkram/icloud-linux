@@ -739,6 +739,9 @@ class ICloudSyncEngine:
         sync_paths=None,
         exclude_paths=None,
         auto_sync=True,
+        revalidate_on_open=False,
+        revalidate_ttl_seconds=30,
+        revalidate_timeout_seconds=10,
     ):
         self.api = api
         self.mirror = mirror
@@ -775,6 +778,15 @@ class ICloudSyncEngine:
         self.is_shutdown = False
         # PyiCloud downloads appear sensitive to concurrent use of one session.
         self.download_semaphore = threading.Semaphore(1)
+        # Open-time revalidation: when enabled, opening an already-hydrated,
+        # clean file first asks iCloud for that file's parent folder listing
+        # (one request) and re-downloads the file if the remote copy changed.
+        self.revalidate_on_open = bool(revalidate_on_open)
+        self.revalidate_ttl_seconds = max(0, int(revalidate_ttl_seconds))
+        self.revalidate_timeout_seconds = max(1, int(revalidate_timeout_seconds))
+        self.revalidated_at = {}
+        self.revalidate_lock = threading.Lock()
+        self.revalidate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-revalidate")
 
     def _log_sync(self, event, level=logging.INFO, **fields):
         details = " ".join(f"{key}={value!r}" for key, value in fields.items() if value is not None)
@@ -822,10 +834,11 @@ class ICloudSyncEngine:
                 self.scheduled_downloads.clear()
             for timer in timers:
                 timer.cancel()
-            try:
-                self.executor.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                self.executor.shutdown(wait=False)
+            for pool in (self.executor, self.revalidate_executor):
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    pool.shutdown(wait=False)
             for thread in list(self.threads):
                 thread.join(timeout=1)
 
@@ -960,6 +973,112 @@ class ICloudSyncEngine:
             checksum = self.mirror.file_sha256(path)
             self.state.mark_hydrated(path, checksum, stats.st_size, int(stats.st_mtime))
             self._log_sync("hydrate-complete", level=logging.INFO, path=path, source="remote", size=stats.st_size)
+
+    def revalidate_file(self, path):
+        """Re-check one hydrated file against iCloud before it is served.
+
+        If the remote copy changed, the new version is downloaded (atomically
+        replacing the local file) before returning. Returns True if the file
+        was refreshed, False otherwise. Never raises: on any failure the
+        existing local copy keeps being served and the regular metadata crawl
+        picks the change up later.
+        """
+        if not self.revalidate_on_open or self.is_shutdown:
+            return False
+        if not self._path_allowed(path):
+            return False
+        entry = self.state.get_entry(path)
+        if (
+            not entry
+            or entry["type"] != "file"
+            or entry["tombstone"]
+            or entry["dirty"]
+            or not entry["hydrated"]
+            or not entry["remote_drivewsid"]
+        ):
+            return False
+
+        now = time.monotonic()
+        with self.revalidate_lock:
+            last = self.revalidated_at.get(path)
+            if last is not None and now - last < self.revalidate_ttl_seconds:
+                return False
+            self.revalidated_at[path] = now
+
+        parent_path = os.path.dirname(path) or "/"
+        name = os.path.basename(path)
+        try:
+            future = self.revalidate_executor.submit(self._refresh_child_meta, parent_path, name)
+            meta = future.result(timeout=self.revalidate_timeout_seconds)
+        except KeyError:
+            # Gone (or renamed) remotely; the next metadata crawl handles that.
+            self._log_sync("revalidate-missing", level=logging.INFO, path=path)
+            return False
+        except Exception as exc:
+            self._log_sync("revalidate-failed", level=logging.WARNING, path=path, error=str(exc) or type(exc).__name__)
+            return False
+
+        with self._path_lock(path):
+            fresh = self.state.get_entry(path)
+            if not fresh or fresh["dirty"] or fresh["tombstone"]:
+                return False
+            if meta["type"] != "file":
+                return False
+            # Apps that "safe save" (e.g. Microsoft Word, many editors) write a
+            # new document and swap it into place, so iCloud reports a new item
+            # id at the same path. Treat that as a content change.
+            replaced = fresh["remote_drivewsid"] != meta["remote_drivewsid"]
+            if replaced:
+                self._log_sync(
+                    "revalidate-replaced",
+                    level=logging.INFO,
+                    path=path,
+                    old_drivewsid=fresh["remote_drivewsid"],
+                    new_drivewsid=meta["remote_drivewsid"],
+                )
+            changed = (
+                replaced
+                or fresh["remote_etag"] != meta["remote_etag"]
+                or fresh["size"] != meta["size"]
+                or fresh["mtime"] != meta["mtime"]
+            )
+            if not changed:
+                self._log_sync("revalidate-fresh", level=logging.DEBUG, path=path)
+                return False
+            self._log_sync(
+                "revalidate-stale",
+                level=logging.INFO,
+                path=path,
+                old_etag=fresh["remote_etag"],
+                new_etag=meta["remote_etag"],
+            )
+            # Point the entry at the new remote version but leave the old bytes
+            # on disk; ensure_local_file replaces them atomically on success.
+            self.state.upsert_entry(
+                {
+                    **meta,
+                    "path": path,
+                    "hydrated": False,
+                    "dirty": False,
+                    "tombstone": False,
+                    "local_sha256": None,
+                    "last_synced_at": fresh.get("last_synced_at"),
+                    "synced_path": path,
+                }
+            )
+
+        try:
+            self.ensure_local_file(path)
+        except Exception as exc:
+            with self._path_lock(path):
+                current = self.state.get_entry(path)
+                if current and not current["dirty"] and not current["hydrated"]:
+                    # Roll back so the previous local copy keeps being served.
+                    self.state.upsert_entry(dict(fresh))
+            self._log_sync("revalidate-download-failed", level=logging.WARNING, path=path, error=str(exc) or type(exc).__name__)
+            return False
+        self._log_sync("revalidate-refreshed", level=logging.INFO, path=path)
+        return True
 
     def _crawl_remote_snapshot(self):
         self.logger.info("Starting remote metadata crawl")
@@ -1729,6 +1848,8 @@ class ICloudFS(Fuse):
         sync_paths=None,
         exclude_paths=None,
         auto_sync=True,
+        revalidate_on_open=False,
+        revalidate_ttl_seconds=30,
     ):
         self.mirror = LocalMirror(cache_dir)
         state_path = os.path.join(cache_dir, "state.sqlite3")
@@ -1752,6 +1873,8 @@ class ICloudFS(Fuse):
             sync_paths=sync_paths,
             exclude_paths=exclude_paths,
             auto_sync=auto_sync,
+            revalidate_on_open=revalidate_on_open,
+            revalidate_ttl_seconds=revalidate_ttl_seconds,
         )
         self.sync_engine.start()
 
@@ -1818,6 +1941,19 @@ class ICloudFS(Fuse):
             return -errno.ENOENT
 
         entry = self.state.get_entry(path)
+        if (
+            entry
+            and entry["type"] == "file"
+            and entry["hydrated"]
+            and not entry["dirty"]
+            and not (flags & os.O_TRUNC)
+            and self.sync_engine is not None
+            and self._is_authenticated()
+        ):
+            # Opt-in (revalidate_on_open): pull a newer remote version, if any,
+            # before serving the cached copy. Fails open to the cached copy.
+            self.sync_engine.revalidate_file(path)
+            return 0
         if entry and entry["type"] == "file" and not entry["hydrated"] and not entry["dirty"]:
             if not self._is_authenticated() or self.sync_engine is None:
                 # No session: serve what we have locally; remote files return EIO
@@ -2209,6 +2345,8 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     sync_paths = config.get("sync_paths", None)      # list of iCloud paths to hydrate, None=all
     exclude_paths = config.get("exclude_paths", None) # deny-list applied before sync_paths
     auto_sync = bool(config.get("auto_sync", True))   # False = manual sync only via icloudctl sync
+    revalidate_on_open = bool(config.get("revalidate_on_open", False))
+    revalidate_ttl_seconds = int(config.get("revalidate_ttl_seconds", 30))
 
     # When running under systemd (no TTY) we never want a failed auth to crash
     # the process — that would trigger Restart=on-failure and hammer Apple's
@@ -2272,6 +2410,8 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
         sync_paths=sync_paths,
         exclude_paths=exclude_paths,
         auto_sync=auto_sync,
+        revalidate_on_open=revalidate_on_open,
+        revalidate_ttl_seconds=revalidate_ttl_seconds,
     )
 
     try:
