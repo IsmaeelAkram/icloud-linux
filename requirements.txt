@@ -3,7 +3,8 @@
 --no-binary=fuse-python
 fuse-python==1.0.9
 pyyaml
-pyicloud>=2.6.4
+# 2026.12.0 breaks sign-in (SRP init 400, code -900007); pin to last known-good.
+pyicloud==2026.11.2
 # pyicloud 2.7.0 imports its Notes renderer from the core package, but
 # declares rich only in optional extras. Keep fresh installs importable.
 rich>=15.0.0
