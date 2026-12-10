@@ -241,6 +241,18 @@ cp -r ~/.cache/icloud-linux/mirror/Downloads/ ~/Desktop/intake/
 
 The mirror is a plain directory on disk — reads are instant, no network involved. Copying from the FUSE mount works too but may trigger downloads for any files not yet hydrated.
 
+## Deleting Files And The Trash
+
+Deletes made through the mount (`rm`, Shift+Delete, or "Move to Trash" in a file manager) are sent to iCloud Drive's **Recently Deleted**, the same place deletes from a Mac or iCloud.com go. They can be recovered there for about 30 days.
+
+File managers such as GNOME Files, Dolphin and Thunar keep their trash in a `.Trash-<uid>` (or `.Trash`) folder at the top of the mount. That folder is **local-only**:
+
+- It is never uploaded, and a `.Trash-*` folder in iCloud Drive is ignored.
+- Moving a file to the trash deletes it from iCloud Drive (into Recently Deleted) and keeps a copy in the local trash, so "Restore" in the file manager works as usual. A restored file is uploaded again as a new file.
+- Emptying the trash only frees local disk space; it causes no network traffic.
+- If a file had not been downloaded yet, it is downloaded before it is moved to the trash, so the local copy is complete.
+- The local trash is per machine and is removed by `icloudctl clear-cache`. Recently Deleted in iCloud still has the files.
+
 ## Local Cache And Sync State
 
 The project keeps its local state here:

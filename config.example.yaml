@@ -60,6 +60,19 @@ cookie_dir: "~/.config/icloud-linux/cookies"
 #                   constant polling is wasteful.
 auto_sync: true
 
+# Revalidate on open (opt-in).
+# false (default) — opening a file that is already cached serves the local copy;
+#                   remote edits arrive only via the periodic metadata crawl.
+# true            — opening a cached, unmodified file first lists its parent
+#                   folder in iCloud (one request). If the remote version changed,
+#                   the new version is downloaded before the open completes. On any
+#                   error or timeout the cached copy is served as before. Files with
+#                   unsynced local edits are never touched.
+revalidate_on_open: false
+# Skip re-checking the same file if it was checked within this many seconds
+# (keeps file managers and thumbnailers from hammering iCloud).
+revalidate_ttl_seconds: 30
+
 # FUSE options
 fuse_options:
   allow_other: false  # Set to true to allow other users to access the mount
