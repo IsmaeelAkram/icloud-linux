@@ -220,6 +220,7 @@ def _coerce_state(state):
         "detail": state.get("detail") if isinstance(state.get("detail"), str) else None,
         "trusted": state.get("trusted") is True,
         "reason": state.get("reason") if isinstance(state.get("reason"), str) else None,
+        "count": state.get("count") if _is_number(state.get("count")) else None,
     }
     return result
 
@@ -615,6 +616,278 @@ def _last_known_rows(rows, snapshot, now):
         as_of = format_since(snapshot["updated_at"], now)
         _show(rows, "queue", text + (" (as of %s)" % as_of if as_of else ""))
     _show_submenu(rows, "activity", ACTIVITY_LABEL, _activity_rows(snapshot, now))
+
+
+# -- Notifications -----------------------------------------------------------------------
+#
+# v1 notifies only about sign-in and service problems; everything else shows in
+# the icon alone. Each category has one notification at a time, which a newer
+# one replaces and which is withdrawn once the problem is gone. tray.py sends
+# what NotificationPolicy.update() returns.
+
+NOTIFY_CATEGORIES = ("service", "sign_in")  # also the order in which two due at once go out
+NOTIFY_TIMINGS = {
+    # Nothing for this long after the icon starts (the state settles at login) ...
+    "startup_quiet": 120,
+    # ... except sign-in problems, which may come sooner.
+    "sign_in_startup_quiet": 20,
+    # At most one new notification this often.
+    "gap": 30,
+    # Nothing that becomes due this soon after you chose an action in the menu
+    # or a notification: you are already dealing with it.
+    "action_quiet": 180,
+    # Any later success clears an expired session, so wait this long first.
+    "session_expired_after": 60,
+    "not_responding_after": 120,
+    # Started offline: only once the network is back and it has lasted this long.
+    "started_offline_after": 120,
+}
+# Demo mode shows a scenario's notification right away.
+DEMO_NOTIFY_TIMINGS = dict((key, 0) for key in NOTIFY_TIMINGS)
+NOTIFY_URGENCY = 1  # normal: critical would bypass Do Not Disturb and never time out
+NOTIFY_BUTTONS = {
+    "reconnect": "Reconnect",
+    "sign_in": "Sign In Again…",
+    "accept_terms": "Review and Accept…",
+    "view_log": "View Log…",
+    "restart": "Restart",
+    "start": "Start",
+}
+# What a notification button does is what the menu row with the same action
+# does; these change the service, so they start the action_quiet time.
+SERVICE_ACTIONS = ("reconnect", "restart", "start", "sign_in", "accept_terms")
+_SIGN_IN_BUTTONS = ("sign_in",)
+# (category, kind) -> (title, body, buttons). Kinds missing here never notify.
+NOTIFICATIONS = {
+    ("sign_in", "session_expired"): (
+        "iCloud session expired",
+        "Downloaded files still open; nothing syncs until iCloud Drive reconnects.",
+        ("reconnect", "sign_in"),
+    ),
+    ("sign_in", "reauth_required"): (
+        "iCloud Drive is read-only",
+        "It started without a valid iCloud session. Sign in to sync again.",
+        _SIGN_IN_BUTTONS,
+    ),
+    ("sign_in", "terms_required"): (
+        "Apple updated the iCloud terms", "Accept them to keep iCloud Drive syncing.", ("accept_terms",),
+    ),
+    ("sign_in", "bad_credentials"): (
+        "Apple ID or password not accepted", "Run ./icloudctl configure, then sign in again.", _SIGN_IN_BUTTONS,
+    ),
+    ("sign_in", "account_locked"): (
+        "Your Apple Account is locked", "Unlock it at iforgot.apple.com, then sign in again.", _SIGN_IN_BUTTONS,
+    ),
+    ("sign_in", "offline_at_startup"): (
+        "iCloud Drive started offline",
+        "The network is back. Reconnect to sync; until then the folder is read-only.",
+        ("reconnect",),
+    ),
+    ("service", "keeps_stopping"): (
+        "iCloud Drive keeps stopping",
+        "It exited with an error {times} in 10 minutes. The iCloud Drive folder isn't available.",
+        ("view_log", "restart"),
+    ),
+    ("service", "failed"): (
+        "iCloud Drive stopped with an error", "It won't restart by itself{exit_code}.", ("view_log", "start"),
+    ),
+    ("service", "not_responding"): (
+        "iCloud Drive isn't responding", "Opening files in the iCloud Drive folder may hang.", ("restart",),
+    ),
+    ("service", "needs_restart"): (
+        "iCloud Drive needs a restart", "Its program files were moved or changed while it was running.",
+        ("restart",),
+    ),
+}
+NOTIFICATIONS[("sign_in", "unknown")] = NOTIFICATIONS[("sign_in", "reauth_required")]
+
+# The state can't tell whether the problem is still there (the driver is
+# stopped or restarting, say): the episode stays as it is.
+_UNKNOWN = "unknown-now"
+
+
+def _sign_in_kind(state, snapshot):
+    sid = state["id"]
+    if sid == "sign_in":
+        return state["reason"] or "unknown"
+    if sid == "offline" and state["reason"] == "offline_at_startup":
+        return "offline_at_startup"
+    if not state["trusted"] or sid in ("needs_restart", "starting"):
+        return _UNKNOWN
+    if snapshot is not None and snapshot["auth"]["state"] in ("expired", "signed_out"):
+        return _UNKNOWN  # still signed out, behind a state that comes first (disk full)
+    return None
+
+
+def _service_kind(state, unit):
+    sid = state["id"]
+    if sid == "failed":
+        # Stops you asked for end in success; a stop that took too long, in timeout.
+        if unit is not None and unit["Result"] in ("success", "timeout"):
+            return None
+        return "failed"
+    if sid in ("keeps_stopping", "not_responding", "needs_restart"):
+        return sid
+    return None
+
+
+def notification_body(command, actions_supported=True):
+    """Return a notification's body; without buttons it names the menu items instead."""
+    body = command["body"]
+    if actions_supported or not command["actions"]:
+        return body
+    labels = [label for _, label in command["actions"]]
+    return "%s In the iCloud Drive menu, choose %s." % (body, " or ".join(labels))
+
+
+class _Episode:
+    def __init__(self, kind, since_mono):
+        self.kind = kind
+        self.since_mono = since_mono
+        # Sent, or dropped because it came up right after one of your actions.
+        self.done = False
+
+
+class NotificationPolicy:
+    """Decides when the tray shows or withdraws a notification. Pure; never raises.
+
+    Call update() after every refresh with the state the icon shows. It
+    returns commands for tray.py, in order:
+      {"op": "notify", "category", "kind", "title", "body", "icon", "actions": [(action, label), ...]}
+      {"op": "close", "category"}
+    A notify replaces the category's earlier notification.
+
+    The rules: a notification goes out once per episode (a problem of one
+    kind that lasts), on the change into it, or once when the icon starts
+    (at login) while the problem is still there. Nothing goes out in the
+    first startup_quiet seconds (sign_in_startup_quiet for sign-in), more
+    often than every gap seconds, or for an episode that becomes due within
+    action_quiet seconds of your last action. An expired session must last
+    session_expired_after seconds, a driver that doesn't respond
+    not_responding_after, and a start without network started_offline_after
+    with the network back. Stops you asked for never notify. When the
+    problem is gone the notification is withdrawn; there is no "fixed"
+    message.
+    """
+
+    def __init__(self, start_mono, timings=None):
+        self.start_mono = start_mono
+        self.timings = dict(NOTIFY_TIMINGS)
+        if timings:
+            self.timings.update(timings)
+        self.episodes = dict((category, None) for category in NOTIFY_CATEGORIES)
+        # The episode whose notification is up, per category.
+        self.shown = dict((category, None) for category in NOTIFY_CATEGORIES)
+        self.last_sent_mono = None
+        self.last_action_mono = None
+
+    def note_action(self, now_mono):
+        """You chose an action that changes the service (see SERVICE_ACTIONS)."""
+        self.last_action_mono = now_mono
+
+    def update(self, state, snapshot, unit, now_mono, now, network_available=None):
+        """Return the commands for this refresh (see the class docstring).
+
+        *state* is derive_state()'s result, *snapshot* and *unit* what it was
+        derived from, *now_mono* time.monotonic(), *now* time.time(), and
+        *network_available* what Gio.NetworkMonitor says (None: unknown).
+        """
+        try:
+            return self._update(state, snapshot, unit, now_mono, now, network_available)
+        except Exception:
+            return []
+
+    def _update(self, state, snapshot, unit, now_mono, now, network_available):
+        state = _coerce_state(state)
+        if state is None or not _is_number(now_mono) or not _is_number(now):
+            return []
+        snapshot = icloud_status.coerce_snapshot(snapshot) if snapshot is not None else None
+        unit = icloud_status.coerce_unit(unit)
+        kinds = {"sign_in": _sign_in_kind(state, snapshot), "service": _service_kind(state, unit)}
+        commands = []
+        for category in NOTIFY_CATEGORIES:
+            kind = kinds[category]
+            if kind == _UNKNOWN:
+                continue
+            episode = self.episodes[category]
+            if kind is None:
+                self.episodes[category] = None
+                self._withdraw(category, commands)
+                continue
+            if episode is None or episode.kind != kind:
+                episode = self.episodes[category] = _Episode(kind, now_mono)
+                if (category, kind) not in NOTIFICATIONS:
+                    episode.done = True
+            if not episode.done and self._due(category, episode, state, snapshot, now_mono, now, network_available):
+                command = self._decide(category, episode, state, unit, now_mono)
+                if command is not None:
+                    commands.append(command)
+                    continue
+            if self.shown[category] is not episode:
+                # Up for an earlier kind of problem, which is over.
+                self._withdraw(category, commands)
+        return commands
+
+    def _withdraw(self, category, commands):
+        if self.shown[category] is not None:
+            self.shown[category] = None
+            commands.append({"op": "close", "category": category})
+
+    def _due(self, category, episode, state, snapshot, now_mono, now, network_available):
+        """True once the problem has lasted long enough to be worth a notification."""
+        lasted = now_mono - episode.since_mono
+        kind, timings = episode.kind, self.timings
+        if kind in ("session_expired", "offline_at_startup"):
+            since = snapshot["auth"]["since"] if snapshot is not None else None
+            if since is not None and since <= now:
+                lasted = max(lasted, now - since)
+            if kind == "session_expired":
+                return lasted >= timings["session_expired_after"]
+            return network_available is True and lasted >= timings["started_offline_after"]
+        if kind == "not_responding":
+            heartbeat = snapshot["heartbeat_mono"] if snapshot is not None else None
+            if heartbeat is not None:
+                lasted = max(lasted, now_mono - heartbeat - icloud_status.TRUST_HEARTBEAT_SECONDS)
+            return lasted >= timings["not_responding_after"]
+        return True
+
+    def _decide(self, category, episode, state, unit, now_mono):
+        """Return the notify command if it may go out now; None to wait or after dropping it."""
+        quiet = self.timings["sign_in_startup_quiet" if category == "sign_in" else "startup_quiet"]
+        if now_mono - self.start_mono < quiet:
+            return None
+        if self.last_action_mono is not None and 0 <= now_mono - self.last_action_mono < self.timings["action_quiet"]:
+            episode.done = True
+            return None
+        if self.last_sent_mono is not None and now_mono - self.last_sent_mono < self.timings["gap"]:
+            return None
+        command = self._command(category, episode.kind, state, unit)
+        episode.done = True
+        self.last_sent_mono = now_mono
+        self.shown[category] = episode
+        return command
+
+    def _command(self, category, kind, state, unit):
+        title, body, buttons = NOTIFICATIONS[(category, kind)]
+        exit_status = unit["ExecMainStatus"] if unit is not None else None
+        count = int(state["count"]) if state["count"] else 0
+        body = body.format(
+            times=icloud_status._plural(count, "time") if count > 1 else "several times",
+            exit_code=" (exit code %d)" % exit_status if exit_status else "",
+        )
+        return {
+            "op": "notify",
+            "category": category,
+            "kind": kind,
+            "title": title,
+            "body": body,
+            "icon": state["icon"],
+            "actions": [(action, NOTIFY_BUTTONS[action]) for action in buttons],
+        }
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 # -- Demo mode -------------------------------------------------------------------------

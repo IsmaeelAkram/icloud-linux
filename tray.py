@@ -13,6 +13,10 @@ restart or start icloud.service, and Sign In Again... and View Log... open a
 terminal in a scope of their own. It never reads config.yaml or the log, and
 never touches the mounted folder itself.
 
+It also sends desktop notifications for sign-in and service problems (see
+tray_model.NotificationPolicy), whose buttons run the same actions as the
+menu; --no-notifications turns them off.
+
 This is the only file in the repository that imports gi. Turn it on with
 './icloudctl tray enable', which runs it as icloud-tray.service.
 
@@ -21,6 +25,9 @@ Usage:
   /usr/bin/python3 tray.py --check    check the dependencies and exit
   /usr/bin/python3 tray.py --demo NAME|all
                                       show demo states; actions do nothing
+                                      (one NAME also shows its notification)
+  /usr/bin/python3 tray.py --no-notifications
+                                      run the status icon without notifications
 """
 
 import argparse
@@ -43,6 +50,11 @@ INDICATOR_ID = "icloud-linux"
 DEMO_INDICATOR_ID = "icloud-linux-demo"
 WATCHER_NAME = "org.kde.StatusNotifierWatcher"
 NOTIFICATIONS_NAME = "org.freedesktop.Notifications"
+NOTIFICATIONS_PATH = "/org/freedesktop/Notifications"
+NOTIFICATIONS_INTERFACE = "org.freedesktop.Notifications"
+# How long to wait for the notification server when withdrawing at exit.
+CLOSE_AT_EXIT_TIMEOUT_MS = 1000
+DEMO_NOTIFICATION_NOTE = " (Demo: its buttons only log what they would do.)"
 SYSTEMD_NAME = "org.freedesktop.systemd1"
 SYSTEMD_PATH = "/org/freedesktop/systemd1"
 SYSTEMD_MANAGER = "org.freedesktop.systemd1.Manager"
@@ -230,13 +242,13 @@ class Actions:
     def start(self):
         self.systemd.unit_job("StartUnit")
 
-    def sign_in(self, accept_terms=False):
-        self._terminal("reauth", ["--accept-terms"] if accept_terms else [])
+    def sign_in(self, accept_terms=False, activation_token=None):
+        self._terminal("reauth", ["--accept-terms"] if accept_terms else [], activation_token)
 
-    def view_log(self):
-        self._terminal("logs", [])
+    def view_log(self, activation_token=None):
+        self._terminal("logs", [], activation_token)
 
-    def _terminal(self, command, args):
+    def _terminal(self, command, args, activation_token=None):
         argv = icloudctl_in_terminal(command, args, which=self.which)
         if argv is None:
             logger.warning(
@@ -244,7 +256,16 @@ class Actions:
                 ICLOUDCTL, " ".join([command] + args),
             )
             return
-        self.spawn(argv)
+        if activation_token:
+            # Lets the terminal take the focus (on Wayland it can't otherwise).
+            self.spawn(argv, activation_environment(activation_token))
+        else:
+            self.spawn(argv)
+
+
+def activation_environment(token):
+    """The variables that pass a notification's activation token to the program it starts."""
+    return {"XDG_ACTIVATION_TOKEN": token, "DESKTOP_STARTUP_ID": token}
 
 
 class DemoActions:
@@ -269,11 +290,16 @@ class DemoActions:
     def start(self):
         self._log("start icloud.service")
 
-    def sign_in(self, accept_terms=False):
-        self._log("open a terminal running ./icloudctl reauth%s" % (" --accept-terms" if accept_terms else ""))
+    def sign_in(self, accept_terms=False, activation_token=None):
+        self._log("open a terminal running ./icloudctl reauth%s%s" % (
+            " --accept-terms" if accept_terms else "", _with_token(activation_token)))
 
-    def view_log(self):
-        self._log("open a terminal running ./icloudctl logs")
+    def view_log(self, activation_token=None):
+        self._log("open a terminal running ./icloudctl logs%s" % _with_token(activation_token))
+
+
+def _with_token(activation_token):
+    return " (with an activation token)" if activation_token else ""
 
 
 class TrayController:
@@ -281,13 +307,17 @@ class TrayController:
 
     *ui* has update(view) and quit(); *systemd* has refresh(callback),
     calling back with icloud.service's properties or None, and an
-    ``available`` flag; *actions* is Actions or DemoActions. Every entry
-    point is guarded: an exception is logged (rate-limited) and the icon
-    keeps running.
+    ``available`` flag; *actions* is Actions or DemoActions. *notifier*
+    (None: no notifications) has show(command) and close(category) for
+    tray_model.NotificationPolicy's commands, and calls
+    notification_action() when a button is chosen; *network* returns
+    whether the network is up (None: unknown). Every entry point is
+    guarded: an exception is logged (rate-limited) and the icon keeps
+    running.
     """
 
     def __init__(self, ui, actions, systemd=None, status=None, reauth_path=None,
-                 monotonic=time.monotonic, clock=time.time, demo=None):
+                 monotonic=time.monotonic, clock=time.time, demo=None, notifier=None, network=None):
         self.ui = ui
         self.actions = actions
         self.systemd = systemd
@@ -307,6 +337,13 @@ class TrayController:
         self.view = None
         self.reconnect_at = None
         self.check_requested_mono = None
+        self.state = None
+        self.notifier = notifier
+        self.network = network
+        self.policy = None
+        if notifier is not None:
+            timings = tray_model.DEMO_NOTIFY_TIMINGS if self.demo else None
+            self.policy = tray_model.NotificationPolicy(monotonic(), timings)
 
     # -- Entry points (each guarded) ------------------------------------------------
 
@@ -318,6 +355,10 @@ class TrayController:
     def activate(self, slot_key):
         """A menu row (or the middle click on the icon) was chosen."""
         self._guard("action", self._activate, slot_key)
+
+    def notification_action(self, action, activation_token=None):
+        """A notification's button was chosen: run what the menu row with that action runs."""
+        self._guard("action", self._notification_action, action, activation_token)
 
     # -- Internals ---------------------------------------------------------------------
 
@@ -392,6 +433,7 @@ class TrayController:
                 is_alive=icloud_status.pid_alive if unit is None else None,
             )
         context["error"] = error
+        self.state = state
         return tray_model.build_view(state, snapshot, unit, now, context)
 
     def _refresh(self):
@@ -400,12 +442,40 @@ class TrayController:
         self.ui.update(view)
         # Only a menu that was actually drawn counts as recovery.
         self.consecutive_errors = 0
+        self._notify()
+
+    def _notify(self):
+        """Show or withdraw notifications for the state just shown. Errors stay in here."""
+        if self.policy is None or self.state is None:
+            return
+        try:
+            network = self.network() if self.network is not None else None
+            commands = self.policy.update(self.state, self.snapshot, self.unit, self.monotonic(), self.clock(),
+                                          network_available=network)
+            for command in commands:
+                if command["op"] == "notify":
+                    if self.demo is not None:
+                        command = dict(command, body=command["body"] + DEMO_NOTIFICATION_NOTE)
+                    logger.info("Notification: %s", command["title"])
+                    self.notifier.show(command)
+                else:
+                    self.notifier.close(command["category"])
+        except Exception:
+            self.errors.error("notify", "Couldn't update the notifications")
 
     def _next_demo(self):
         self.demo_index = (self.demo_index + 1) % len(self.demo)
         self.demo_switched_mono = self.monotonic()
 
-    def _activate(self, slot_key):
+    def _notification_action(self, action, activation_token):
+        for key, row in (self.view or {}).get("rows", {}).items():
+            if row["visible"] and row["sensitive"] and row["action"] == action:
+                self._activate(key, activation_token)
+                return
+        # The problem is over (or the menu offers something else now).
+        logger.info("Ignored the notification's %s: not available right now", action)
+
+    def _activate(self, slot_key, activation_token=None):
         row = (self.view or {}).get("rows", {}).get(slot_key)
         # Only what the menu shows right now can run, so a stale click can't
         # restart a service that has since stopped.
@@ -413,6 +483,9 @@ class TrayController:
             logger.info("Ignored %s: not available right now", slot_key)
             return
         action = row["action"]
+        if self.policy is not None and action in tray_model.SERVICE_ACTIONS:
+            self.policy.note_action(self.monotonic())
+        token = {"activation_token": activation_token} if activation_token else {}
         if action == "quit":
             logger.info("Quit chosen; the status icon comes back at the next login")
             self.ui.quit()
@@ -431,9 +504,9 @@ class TrayController:
         elif action == "start":
             self.actions.start()
         elif action in ("sign_in", "accept_terms"):
-            self.actions.sign_in(accept_terms=action == "accept_terms")
+            self.actions.sign_in(accept_terms=action == "accept_terms", **token)
         elif action == "view_log":
-            self.actions.view_log()
+            self.actions.view_log(**token)
         self._refresh()
 
 
@@ -568,10 +641,17 @@ class GioLauncher:
         self.bus = bus
         self.errors = errors or RateLimitedLog()
 
-    def spawn(self, argv):
+    def spawn(self, argv, environ=None):
+        """Start *argv*, adding the variables in *environ* to its environment."""
         Gio = self.ns.Gio
         try:
-            process = Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE)
+            if environ:
+                launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
+                for name, value in environ.items():
+                    launcher.setenv(name, value, True)
+                process = launcher.spawnv(argv)
+            else:
+                process = Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE)
         except Exception as exc:
             self.errors.error("spawn", "Couldn't run %s: %s" % (argv[0], exc), exc_info=False)
             return
@@ -608,6 +688,223 @@ class GioLauncher:
             "ShowFolders", GLib.Variant("(ass)", ([uri], "")), None, Gio.DBusCallFlags.NONE,
             DBUS_TIMEOUT_MS, None, done, None,
         )
+
+
+class Notifier:
+    """Desktop notifications over org.freedesktop.Notifications: one per category, replaced in place.
+
+    Works without a notification server: calls then fail and are logged
+    (rate-limited). It follows the server's capabilities: without "actions"
+    the body names the menu items instead of showing buttons, and with
+    "body-markup" the body is escaped. A button runs *on_action(action,
+    activation_token)*; the token is the one the server sent just before
+    (ActivationToken), so a terminal the action opens can take the focus.
+    """
+
+    def __init__(self, ns, bus, on_action, errors=None, app_name=tray_model.TITLE):
+        self.ns = ns
+        self.bus = bus
+        self.on_action = on_action
+        self.errors = errors or RateLimitedLog()
+        self.app_name = app_name
+        # The server's capabilities, once it answered GetCapabilities.
+        self.capabilities = None
+        # category -> the id of its notification (0: none), whether a Notify
+        # is waiting for its reply, what to do once it comes, and its buttons.
+        self.slots = {
+            category: {"id": 0, "busy": False, "queued": None, "actions": ()}
+            for category in tray_model.NOTIFY_CATEGORIES
+        }
+        self.tokens = {}
+        self.subscriptions = []
+        self.watch = None
+
+    def start(self):
+        Gio = self.ns.Gio
+        for member, handler in (
+            ("ActivationToken", self._on_activation_token),
+            ("ActionInvoked", self._on_action_invoked),
+            ("NotificationClosed", self._on_closed),
+        ):
+            self.subscriptions.append(self.bus.signal_subscribe(
+                NOTIFICATIONS_NAME, NOTIFICATIONS_INTERFACE, member, NOTIFICATIONS_PATH, None,
+                Gio.DBusSignalFlags.NONE, self._signal_handler(member, handler),
+            ))
+        self.watch = Gio.bus_watch_name_on_connection(
+            self.bus, NOTIFICATIONS_NAME, Gio.BusNameWatcherFlags.NONE, self._on_appeared, self._on_vanished,
+        )
+
+    # -- Commands from the policy -----------------------------------------------------
+
+    def show(self, command):
+        slot = self.slots[command["category"]]
+        if slot["busy"]:
+            slot["queued"] = ("show", command)
+            return
+        self._notify(slot, command)
+
+    def close(self, category):
+        slot = self.slots[category]
+        if slot["busy"]:
+            slot["queued"] = ("close", None)
+            return
+        self._close(slot)
+
+    def withdraw_all(self):
+        """Withdraw every notification (at exit, so no button is left that nothing answers)."""
+        for slot in self.slots.values():
+            if not slot["id"]:
+                continue
+            try:
+                self.bus.call_sync(
+                    NOTIFICATIONS_NAME, NOTIFICATIONS_PATH, NOTIFICATIONS_INTERFACE, "CloseNotification",
+                    self.ns.GLib.Variant("(u)", (slot["id"],)), None, self.ns.Gio.DBusCallFlags.NONE,
+                    CLOSE_AT_EXIT_TIMEOUT_MS, None,
+                )
+            except Exception as exc:
+                logger.info("Couldn't withdraw a notification at exit: %s", exc)
+            slot["id"] = 0
+
+    def _call(self, method, params, reply_type, callback):
+        GLib, Gio = self.ns.GLib, self.ns.Gio
+        self.bus.call(
+            NOTIFICATIONS_NAME, NOTIFICATIONS_PATH, NOTIFICATIONS_INTERFACE, method, params,
+            GLib.VariantType.new(reply_type) if reply_type else None, Gio.DBusCallFlags.NONE,
+            DBUS_TIMEOUT_MS, None, callback, None,
+        )
+
+    def _notify(self, slot, command):
+        GLib = self.ns.GLib
+        capabilities = self.capabilities
+        # Until the server answered, assume buttons and plain text.
+        with_buttons = capabilities is None or "actions" in capabilities
+        body = tray_model.notification_body(command, with_buttons)
+        if capabilities is not None and "body-markup" in capabilities:
+            body = GLib.markup_escape_text(body, -1)
+        actions = []
+        if with_buttons:
+            for action, label in command["actions"]:
+                actions += [action, label]
+        hints = {"urgency": GLib.Variant("y", tray_model.NOTIFY_URGENCY)}
+        params = GLib.Variant("(susssasa{sv}i)", (
+            self.app_name, slot["id"], command["icon"], command["title"], body, actions, hints, -1,
+        ))
+
+        def done(bus, result, *_):
+            try:
+                slot["busy"] = False
+                try:
+                    reply = bus.call_finish(result).unpack()
+                except Exception as exc:
+                    self.errors.error("notify-call", "Couldn't show a notification: %s" % exc, exc_info=False)
+                    reply = None
+                if reply:
+                    slot["id"] = reply[0]
+                    slot["actions"] = tuple(action for action, _ in command["actions"]) if with_buttons else ()
+                else:
+                    slot["id"], slot["actions"] = 0, ()
+                self._run_queued(slot)
+            except Exception:
+                self.errors.error("notify-callback", "Error handling the reply to Notify")
+
+        slot["busy"] = True
+        try:
+            self._call("Notify", params, "(u)", done)
+        except Exception:
+            slot["busy"] = False
+            raise
+
+    def _close(self, slot):
+        notification_id = slot["id"]
+        slot["id"], slot["actions"] = 0, ()
+        if not notification_id:
+            return
+        self.tokens.pop(notification_id, None)
+
+        def done(bus, result, *_):
+            try:
+                bus.call_finish(result)
+            except Exception as exc:
+                # It may be gone already (dismissed, or the server restarted).
+                logger.info("Couldn't withdraw a notification: %s", exc)
+
+        self._call("CloseNotification", self.ns.GLib.Variant("(u)", (notification_id,)), None, done)
+
+    def _run_queued(self, slot):
+        queued, slot["queued"] = slot["queued"], None
+        if queued is None:
+            return
+        if queued[0] == "show":
+            self._notify(slot, queued[1])
+        else:
+            self._close(slot)
+
+    # -- Signals from the server ---------------------------------------------------------
+
+    def _signal_handler(self, member, handler):
+        def callback(connection, sender, path, interface, signal_name, parameters, *_):
+            try:
+                handler(*parameters.unpack())
+            except Exception:
+                self.errors.error("notify-signal", "Error handling the notification signal %s" % member)
+        return callback
+
+    def _slot_for(self, notification_id):
+        for slot in self.slots.values():
+            if notification_id and slot["id"] == notification_id:
+                return slot
+        return None  # another program's notification
+
+    def _on_activation_token(self, notification_id, token):
+        if self._slot_for(notification_id) is not None:
+            self.tokens[notification_id] = token
+
+    def _on_action_invoked(self, notification_id, action):
+        slot = self._slot_for(notification_id)
+        if slot is None or action not in slot["actions"]:
+            return
+        self.on_action(action, self.tokens.pop(notification_id, None))
+
+    def _on_closed(self, notification_id, reason):
+        self.tokens.pop(notification_id, None)
+        slot = self._slot_for(notification_id)
+        if slot is not None:
+            slot["id"], slot["actions"] = 0, ()
+
+    def _on_appeared(self, connection, name, owner):
+        def done(bus, result, *_):
+            try:
+                self.capabilities = set(bus.call_finish(result).unpack()[0])
+                logger.info("Notification server: %s", ", ".join(sorted(self.capabilities)) or "no capabilities")
+            except Exception as exc:
+                self.errors.error("notify-call", "Couldn't ask the notification server: %s" % exc, exc_info=False)
+
+        try:
+            self._call("GetCapabilities", None, "(as)", done)
+        except Exception:
+            self.errors.error("notify-call", "Couldn't ask the notification server")
+
+    def _on_vanished(self, connection, name):
+        # A new server (after a shell restart, say) knows none of the old ids.
+        self.capabilities = None
+        self.tokens.clear()
+        for slot in self.slots.values():
+            slot["id"], slot["actions"] = 0, ()
+
+
+def network_monitor(ns):
+    """Return a function telling whether the network is up (None: unknown)."""
+    try:
+        monitor = ns.Gio.NetworkMonitor.get_default()
+    except Exception:
+        return lambda: None
+
+    def available():
+        try:
+            return bool(monitor.get_network_available())
+        except Exception:
+            return None
+    return available
 
 
 def make_indicator(ns, indicator_id, icon):
@@ -768,6 +1065,9 @@ def run(args):
             logger.error("Unknown demo %r; choose all or one of: %s", args.demo, ", ".join(tray_model.DEMO_SCENARIOS))
             return 2
 
+    # Demo mode shows notifications only for one named state; "all" would
+    # send one every few seconds.
+    notifications = not args.no_notifications and (demo is None or len(demo) == 1)
     result = {"code": 0}
     loop = GLib.MainLoop()
     state = {}
@@ -797,10 +1097,20 @@ def run(args):
             holder = {}
             ui = GtkUI(ns, DEMO_INDICATOR_ID if demo else INDICATOR_ID,
                        lambda slot: holder["controller"].activate(slot), quit_with)
-            controller = TrayController(ui, actions, systemd=systemd, demo=demo)
+            notifier = None
+            if notifications:
+                notifier = Notifier(ns, bus, lambda action, token: holder["controller"].notification_action(
+                    action, token), errors=errors)
+                notifier.start()
+                state["notifier"] = notifier
+            # A demo of "started offline" needs the network to be back.
+            network = (lambda: True) if demo is not None else network_monitor(ns)
+            controller = TrayController(ui, actions, systemd=systemd, demo=demo, notifier=notifier, network=network)
             holder["controller"] = controller
             state["controller"] = controller
             log_environment_hints(ns, bus)
+            if args.no_notifications:
+                logger.info("Notifications are off (--no-notifications)")
             controller.tick()
             GLib.timeout_add_seconds(TICK_SECONDS, controller.tick)
             logger.info("Status icon running%s", " (demo: %s)" % args.demo if demo else "")
@@ -823,6 +1133,8 @@ def run(args):
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, lambda: (quit_with(0), GLib.SOURCE_REMOVE)[1])
     loop.run()
+    if "notifier" in state:
+        state["notifier"].withdraw_all()
     Gio.bus_unown_name(owner)
     return result["code"]
 
@@ -832,6 +1144,8 @@ def main(argv=None):
     parser.add_argument("--check", action="store_true", help="check the dependencies and exit")
     parser.add_argument("--demo", metavar="NAME", help="show demo state NAME, or all; actions do nothing")
     parser.add_argument("--list-demos", action="store_true", help="list the demo states and exit")
+    parser.add_argument("--no-notifications", action="store_true",
+                        help="don't send desktop notifications about sign-in and service problems")
     args = parser.parse_args(argv)
     if args.check:
         return check_main()

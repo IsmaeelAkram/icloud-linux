@@ -183,9 +183,12 @@ cmd_init() {
 
   write_env "$mount_dir"
   write_service "$mount_dir"
-  # Points an existing status icon unit at this checkout too.
+  # Points an existing status icon unit at this checkout too (keeping
+  # --no-notifications if it was set).
   if [[ -f "$TRAY_UNIT_FILE" ]]; then
-    write_tray_unit
+    local tray_quiet=0
+    tray_notifications_off && tray_quiet=1
+    write_tray_unit "$tray_quiet"
   fi
   systemctl --user daemon-reload
   systemctl --user enable icloud.service >/dev/null
@@ -472,8 +475,12 @@ doctor_tray() {
     bus_name_has_owner org.kde.StatusNotifierWatcher \
       && echo "OK: a panel can show the icon (org.kde.StatusNotifierWatcher)" \
       || echo "WARN: no panel can show the icon yet; see ./icloudctl tray status"
-    bus_name_has_owner org.freedesktop.Notifications \
-      && echo "OK: notification server" || echo "NOTE: no notification server (org.freedesktop.Notifications)"
+    if tray_notifications_off; then
+      echo "NOTE: status icon notifications are off (./icloudctl tray enable turns them on)"
+    else
+      bus_name_has_owner org.freedesktop.Notifications \
+        && echo "OK: notification server" || echo "NOTE: no notification server (org.freedesktop.Notifications)"
+    fi
   else
     echo "NOTE: menu bar icon is off (turn it on with ./icloudctl tray enable)"
   fi
@@ -506,13 +513,18 @@ tray_python() {
   printf '%s' "$python_bin"
 }
 
+# The unit's ExecStart= line; with 1 as $1 the icon sends no notifications.
 tray_exec_line() {
   printf 'ExecStart=%s -sEu %s' "$(systemd_quote_arg "$(tray_python)")" "$(systemd_quote_arg "$REPO_DIR/tray.py")"
+  if [[ "${1:-0}" -eq 1 ]]; then
+    printf ' --no-notifications'
+  fi
 }
 
+# Writes icloud-tray.service; pass 1 to turn notifications off.
 write_tray_unit() {
   local exec_line
-  exec_line="$(tray_exec_line)"
+  exec_line="$(tray_exec_line "${1:-0}")"
   mkdir -p "$SERVICE_DIR"
   cat > "$TRAY_UNIT_FILE" <<EOF
 [Unit]
@@ -557,7 +569,13 @@ tray_unit_state() {
 
 # True if the unit file runs tray.py from this checkout with the chosen Python.
 tray_unit_matches() {
-  [[ -f "$TRAY_UNIT_FILE" ]] && grep -qxF -- "$(tray_exec_line)" "$TRAY_UNIT_FILE"
+  [[ -f "$TRAY_UNIT_FILE" ]] \
+    && grep -qxF -e "$(tray_exec_line 0)" -e "$(tray_exec_line 1)" "$TRAY_UNIT_FILE"
+}
+
+# True if the unit was written by 'tray enable --no-notifications'.
+tray_notifications_off() {
+  [[ -f "$TRAY_UNIT_FILE" ]] && grep -qE '^ExecStart=.* --no-notifications$' "$TRAY_UNIT_FILE"
 }
 
 tray_unit_problem() {
@@ -630,14 +648,16 @@ tray_panel_hint() {
   echo "  Other desktops: see \"Menu bar icon\" in README.md."
 }
 
+# Pass 1 when notifications are off, so no notification hint is printed.
 tray_print_host_hints() {
-  local owner=0
+  local owner=0 quiet="${1:-0}"
   bus_name_has_owner org.kde.StatusNotifierWatcher || owner=$?
   if [[ "$owner" -eq 1 ]]; then
     echo "No panel can show the icon yet (nothing owns org.kde.StatusNotifierWatcher);"
     echo "it appears on its own once one does."
     tray_panel_hint
   fi
+  [[ "$quiet" -eq 1 ]] && return 0
   owner=0
   bus_name_has_owner org.freedesktop.Notifications || owner=$?
   if [[ "$owner" -eq 1 ]]; then
@@ -681,10 +701,14 @@ tray_show_now() {
 }
 
 tray_enable() {
-  if [[ $# -gt 0 ]]; then
-    echo "Unknown option for tray enable: $1"
-    exit 1
-  fi
+  local quiet=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-notifications) quiet=1 ;;
+      *) echo "Unknown option for tray enable: $1"; exit 1 ;;
+    esac
+    shift
+  done
   need_cmd systemctl
   local check
   if ! check="$(tray_check_dependencies)"; then
@@ -692,12 +716,15 @@ tray_enable() {
     printf '%s\n' "$check" | sed 's/^/  /'
     exit 1
   fi
-  write_tray_unit
+  write_tray_unit "$quiet"
   write_tray_autostart
   systemctl --user daemon-reload
   echo "Enabled the status icon; it starts at every login."
+  if [[ "$quiet" -eq 1 ]]; then
+    echo "Notifications are off; ./icloudctl tray enable turns them back on."
+  fi
   tray_show_now
-  tray_print_host_hints
+  tray_print_host_hints "$quiet"
 }
 
 tray_disable() {
@@ -736,7 +763,11 @@ tray_status() {
   esac
   owner=0
   bus_name_has_owner org.freedesktop.Notifications || owner=$?
+  if [[ "$enabled" -eq 1 ]] && tray_notifications_off; then
+    owner=off
+  fi
   case "$owner" in
+    off) echo "Notifications: off (./icloudctl tray enable turns them on)" ;;
     0) echo "Notifications: OK (org.freedesktop.Notifications)" ;;
     1) echo "Notifications: NOT FOUND (nothing owns org.freedesktop.Notifications)" ;;
     *) echo "Notifications: unknown (couldn't ask the session bus)" ;;
@@ -759,9 +790,13 @@ tray_status() {
 }
 
 # Runs the icon in this terminal (for debugging), with the unit stopped
-# meanwhile; starts the unit again afterwards if it was running.
+# meanwhile; starts the unit again afterwards if it was running. Keeps the
+# unit's --no-notifications.
 tray_run() {
   local was_active=0 status=0
+  if tray_notifications_off && [[ " $* " != *" --no-notifications "* ]]; then
+    set -- "$@" --no-notifications
+  fi
   systemctl --user is-active --quiet "$TRAY_UNIT" 2>/dev/null && was_active=1
   systemctl --user stop "$TRAY_UNIT" >/dev/null 2>&1 || true
   if [[ "$was_active" -eq 1 ]]; then
@@ -843,6 +878,9 @@ Commands:
   doctor                   Check local setup health
   tray enable|disable      Show iCloud Drive's status in the menu bar at every
                            login (and now), or stop showing it
+  tray enable --no-notifications
+                           The same, without notifications about sign-in and
+                           service problems
   tray status|logs         Check the menu bar icon; tail its logs
   tray run [--demo NAME]   Run the icon in this terminal (the unit is stopped
                            meanwhile)

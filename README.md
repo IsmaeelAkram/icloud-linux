@@ -216,6 +216,27 @@ The actions:
 - **Sign In Again…** and **View Log…** open a terminal running `./icloudctl reauth` or `./icloudctl logs`.
 - **Quit Status Icon** hides the icon until your next login.
 
+Notifications: the icon also tells you, once, when something needs you and iCloud Drive can't fix it by itself. Its buttons do what the same menu items do.
+
+| When | Notification | Buttons |
+|---|---|---|
+| The iCloud session expired (and stayed expired for a minute) | iCloud session expired | Reconnect, Sign In Again… |
+| It started without a valid session | iCloud Drive is read-only | Sign In Again… |
+| Apple changed its terms | Apple updated the iCloud terms | Review and Accept… |
+| Apple didn't accept the Apple ID or password | Apple ID or password not accepted | Sign In Again… |
+| The Apple Account is locked | Your Apple Account is locked | Sign In Again… |
+| It started offline, and the network has been back for a while | iCloud Drive started offline | Reconnect |
+| The service keeps crashing | iCloud Drive keeps stopping | View Log…, Restart |
+| The service stopped with an error | iCloud Drive stopped with an error | View Log…, Start |
+| The service hasn't answered for 2 minutes | iCloud Drive isn't responding | Restart |
+| Its program files were moved or changed while it ran | iCloud Drive needs a restart | Restart |
+
+- Each problem notifies once, and once more after you log in again if it is still there. When the problem goes away, the notification is withdrawn; there is no "fixed" message, the icon shows it.
+- There is nothing in the first 2 minutes after login (20 s for sign-in problems), nothing new within 3 minutes after you restart, start or sign in from the menu or a notification, and at most one new notification every 30 seconds.
+- Stops and restarts you asked for, network blips, slow or partial checks, and single files that fail never notify; the menu shows those.
+- They use normal urgency, so with Do Not Disturb on they wait quietly in the notification list.
+- To turn them off: `./icloudctl tray enable --no-notifications` (plain `./icloudctl tray enable` turns them back on). `./icloudctl tray demo session-expired` (or any one state) shows that state's notification; its buttons only log what they would do.
+
 Turn it on (Ubuntu 24.04; everything else it needs is already installed):
 
 ```bash
@@ -226,6 +247,7 @@ sudo apt install gir1.2-ayatanaappindicator3-0.1
 The icon appears right away and at every login. Other commands:
 
 ```bash
+./icloudctl tray enable --no-notifications   # the icon without notifications
 ./icloudctl tray disable        # remove the icon and its files
 ./icloudctl tray status         # enabled? running? can a panel show it? dependencies? what iCloud Drive is doing
 ./icloudctl tray logs           # follow the icon's log
@@ -261,9 +283,10 @@ Troubleshooting:
 - **The icon disappeared after Quit.** It comes back at your next login, or run `./icloudctl tray enable` to show it now.
 - **A left click takes a moment** on Fedora and Arch: newer libayatana versions wait to see whether it was a double click.
 - **It says "Status icon hit an error".** See `./icloudctl tray logs`; the icon keeps running and recovers on its own when it can.
+- **No notifications.** `./icloudctl tray status` says whether they are off and whether a notification server is running (bare window managers need one, such as mako or dunst). Without buttons in your notification server, the notification names the menu item to choose instead.
 - `./icloudctl doctor` also checks the icon: whether it is on, its dependencies, the panel, and that both units point at this checkout.
 
-Privacy: the menu shows iCloud file names (files being synced, problems and recent activity), so keep that in mind when you share your screen. The icon reads only `status.json` and systemd's view of the service; it never reads `config.yaml`, your cookies or the log.
+Privacy: the menu shows iCloud file names (files being synced, problems and recent activity), so keep that in mind when you share your screen. Notifications never contain file names or your Apple ID, but GNOME can show them on the lock screen. The icon reads only `status.json` and systemd's view of the service; it never reads `config.yaml`, your cookies or the log.
 
 ## Status File
 

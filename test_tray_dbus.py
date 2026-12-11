@@ -10,6 +10,11 @@ what it saw as one JSON line.
   fake systemd manager and sends it KillUnit, RestartUnit and StartUnit; the
   folder opens through a fake FileManager1, or 'gio open' without one.
   Needs /usr/bin/python3 with PyGObject and dbus-run-session.
+- NotificationsTests: tray.Notifier talks to a fake notification server
+  (capabilities, Notify with replaces_id, CloseNotification, buttons with
+  activation tokens, no server at all), and 'tray.py --demo NAME' sends
+  its notification and runs a button's demo action, or sends none with
+  --no-notifications. Needs the same as SystemdTests.
 - StatusNotifierTests: 'tray.py --demo' registers with a fake
   org.kde.StatusNotifierWatcher; the test checks IconName, AttentionIconName,
   Status and the dbusmenu GetLayout labels, that a click on a demo menu does
@@ -210,6 +215,60 @@ class LifecycleTests(HelperTestCase):
                       result["real"])
         self.assertEqual(result["real_exit"], 0, output)
         self.assertTrue(any("panel shows the icon" in line for line in result["real"]), output)
+        self.assertEqual(self.stub_events(), [])
+
+
+class NotificationsTests(HelperTestCase):
+    def test_notify_replace_buttons_and_close(self):
+        result, output = self.run_helper("notifications", "actions,body,body-markup,persistence")
+        self.assertEqual(result.get("error"), None, output)
+        self.assertEqual(result["capabilities"], ["actions", "body", "body-markup", "persistence"])
+        calls = result["calls"]
+        self.assertEqual(calls[0][0], "GetCapabilities")
+        notify = calls[1]
+        self.assertEqual(notify[0], "Notify")
+        self.assertEqual(notify[1], [
+            "iCloud Drive", 0, "dialog-warning-symbolic", "Apple updated the iCloud terms",
+            "Accept &amp; keep &lt;syncing&gt;.", ["accept_terms", "Review and Accept\u2026"], {"urgency": 1}, -1,
+        ])
+        # The replacement reuses the id; closing and withdrawing at exit use it too.
+        self.assertEqual([call[0] for call in calls[2:]], ["Notify", "CloseNotification", "Notify",
+                                                           "CloseNotification"])
+        self.assertEqual(calls[2][1][1], 100)
+        self.assertEqual(calls[3][1], [100])
+        self.assertEqual(calls[5][1], [101])
+        # Only its own notification's button ran, with the token sent just before.
+        self.assertEqual(result["actions"], [["accept_terms", "token-1"]])
+
+    def test_without_buttons_the_body_names_the_menu_items(self):
+        result, output = self.run_helper("notifications", "body")
+        self.assertEqual(result.get("error"), None, output)
+        notify = result["calls"][1]
+        self.assertEqual(notify[1][4], "Accept & keep <syncing>. In the iCloud Drive menu, choose "
+                                       "Review and Accept\u2026.")
+        self.assertEqual(notify[1][5], [])
+
+    def test_without_a_notification_server(self):
+        result, output = self.run_helper("notifications", "none")
+        self.assertEqual(result.get("error"), None, output)
+        self.assertEqual(result["calls"], [])
+        self.assertTrue(result["logged"], output)
+        self.assertIsNone(result["capabilities"])
+
+    def test_demo_notification_and_its_button(self):
+        result, output = self.run_helper("demo-notification")
+        self.assertEqual(result.get("error"), None, output)
+        title, body, buttons = result["notify"]
+        self.assertEqual(title, "iCloud session expired")
+        self.assertTrue(body.endswith("(Demo: its buttons only log what they would do.)"), body)
+        self.assertEqual(buttons, ["reconnect", "Reconnect", "sign_in", "Sign In Again\u2026"])
+        self.assertTrue(result["clicked_logged"], output)
+        self.assertTrue(result["withdrawn_at_exit"], output)
+        self.assertEqual(result["exit"], 0, output)
+        # With --no-notifications nothing reaches the server.
+        self.assertEqual(result["quiet_notifies"], 0, output)
+        self.assertTrue(result["quiet_logged"], output)
+        self.assertEqual(result["quiet_exit"], 0, output)
         self.assertEqual(self.stub_events(), [])
 
 
@@ -509,6 +568,188 @@ def _helper_sni():
     return result
 
 
+NOTIFICATIONS_XML = """<node><interface name="org.freedesktop.Notifications">
+  <method name="GetCapabilities"><arg type="as" direction="out"/></method>
+  <method name="Notify"><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/>
+    <arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="as" direction="in"/>
+    <arg type="a{sv}" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="out"/></method>
+  <method name="CloseNotification"><arg type="u" direction="in"/></method>
+  <method name="GetServerInformation"><arg type="s" direction="out"/><arg type="s" direction="out"/>
+    <arg type="s" direction="out"/><arg type="s" direction="out"/></method>
+  <signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal>
+  <signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal>
+  <signal name="ActivationToken"><arg type="u"/><arg type="s"/></signal>
+</interface></node>"""
+
+
+class _FakeNotificationServer:
+    """org.freedesktop.Notifications on the private bus; records every call."""
+
+    def __init__(self, Gio, GLib, capabilities):
+        self.GLib = GLib
+        self.capabilities = capabilities
+        self.calls = []
+        self.next_id = 100
+        self.connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.connection.register_object(
+            "/org/freedesktop/Notifications", Gio.DBusNodeInfo.new_for_xml(NOTIFICATIONS_XML).interfaces[0],
+            self._on_call, None, None,
+        )
+        _request_name(self.connection, GLib, "org.freedesktop.Notifications")
+
+    def _on_call(self, connection, sender, path, interface, method, params, invocation):
+        GLib = self.GLib
+        args = list(params.unpack())
+        self.calls.append([method, args])
+        if method == "GetCapabilities":
+            invocation.return_value(GLib.Variant("(as)", (self.capabilities,)))
+        elif method == "Notify":
+            notification_id = args[1]
+            if not notification_id:
+                notification_id = self.next_id
+                self.next_id += 1
+            invocation.return_value(GLib.Variant("(u)", (notification_id,)))
+        elif method == "CloseNotification":
+            invocation.return_value(None)
+            self.emit("NotificationClosed", "(uu)", (args[0], 3))
+        else:
+            invocation.return_value(GLib.Variant("(ssss)", ("fake", "test", "1", "1.2")))
+
+    def emit(self, member, signature, values):
+        self.connection.emit_signal(None, "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                                    member, self.GLib.Variant(signature, values))
+
+    def notifies(self):
+        return [args for method, args in self.calls if method == "Notify"]
+
+
+def _pump(GLib, predicate, seconds=20):
+    """Run the main context until *predicate()* is true or *seconds* pass; return predicate()."""
+    context = GLib.MainContext.default()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        while context.pending():
+            context.iteration(False)
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def _helper_notifications(capabilities):
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+    import logging
+    import tray
+
+    logged = []
+
+    class Collect(logging.Handler):
+        def emit(self, record):
+            logged.append(record.getMessage())
+
+    logging.getLogger("icloud-tray").addHandler(Collect())
+    server = None
+    if capabilities != "none":
+        server = _FakeNotificationServer(Gio, GLib, capabilities.split(","))
+    ns = _namespace(Gio, GLib)
+    actions = []
+    notifier = tray.Notifier(ns, _client_connection(Gio), lambda action, token: actions.append([action, token]))
+    notifier.start()
+    slot = notifier.slots["sign_in"]
+    command = {"op": "notify", "category": "sign_in", "kind": "terms_required",
+               "title": "Apple updated the iCloud terms", "body": "Accept & keep <syncing>.",
+               "icon": "dialog-warning-symbolic", "actions": [("accept_terms", "Review and Accept\u2026")]}
+    result = {"logged": False}
+    if server is None:
+        notifier.show(command)
+        _pump(GLib, lambda: not slot["busy"])
+        result.update(calls=[], logged=any("Couldn't show a notification" in line for line in logged),
+                      capabilities=notifier.capabilities)
+        return result
+    if not _pump(GLib, lambda: notifier.capabilities is not None):
+        return {"error": "no capabilities"}
+    notifier.show(command)
+    if not _pump(GLib, lambda: slot["id"] and not slot["busy"]):
+        return {"error": "no Notify reply", "calls": server.calls}
+    first = slot["id"]
+    # Another program's notification, then this one's token and button.
+    server.emit("ActionInvoked", "(us)", (first + 50, "accept_terms"))
+    server.emit("ActivationToken", "(us)", (first, "token-1"))
+    server.emit("ActionInvoked", "(us)", (first, "accept_terms"))
+    _pump(GLib, lambda: actions)
+    notifier.show(dict(command, title="Apple updated the iCloud terms again"))
+    _pump(GLib, lambda: len(server.notifies()) == 2 and not slot["busy"])
+    notifier.close("sign_in")
+    _pump(GLib, lambda: server.calls[-1][0] == "CloseNotification")
+    notifier.show(command)
+    _pump(GLib, lambda: len(server.notifies()) == 3 and slot["id"] and not slot["busy"])
+    notifier.withdraw_all()
+    _pump(GLib, lambda: server.calls[-1][0] == "CloseNotification")
+    result.update(calls=server.calls, actions=actions, capabilities=sorted(notifier.capabilities))
+    return result
+
+
+def _helper_demo_notification():
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    server = _FakeNotificationServer(Gio, GLib, ["actions", "body"])
+
+    def start(*args):
+        process = subprocess.Popen(
+            [sys.executable, "-sEu", os.path.abspath(__file__), "--helper", "fake-tray"] + list(args),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, universal_newlines=True,
+        )
+        lines = []
+        threading.Thread(target=lambda: lines.extend(line.rstrip("\n") for line in process.stderr),
+                         daemon=True).start()
+        return process, lines
+
+    def has(lines, text):
+        return any(text in line for line in lines)
+
+    result = {}
+    processes = []
+    try:
+        tray_process, lines = start("--demo", "session-expired")
+        processes.append(tray_process)
+        if not _pump(GLib, lambda: server.notifies(), 30):
+            return {"error": "no notification", "lines": lines}
+        notify = server.notifies()[0]
+        result["notify"] = [notify[3], notify[4], notify[5]]
+        server.emit("ActivationToken", "(us)", (100, "token-9"))
+        server.emit("ActionInvoked", "(us)", (100, "sign_in"))
+        result["clicked_logged"] = _pump(GLib, lambda: has(
+            lines, "Demo: would open a terminal running ./icloudctl reauth (with an activation token)"))
+        tray_process.send_signal(signal.SIGTERM)
+        _pump(GLib, lambda: tray_process.poll() is not None)
+        result["exit"] = tray_process.poll()
+        result["withdrawn_at_exit"] = ["CloseNotification", [100]] in server.calls
+        before = len(server.notifies())
+        quiet, quiet_lines = start("--demo", "session-expired", "--no-notifications")
+        processes.append(quiet)
+        _pump(GLib, lambda: has(quiet_lines, "FAKE icon"), 30)
+        quiet.send_signal(signal.SIGTERM)
+        _pump(GLib, lambda: quiet.poll() is not None)
+        result["quiet_exit"] = quiet.poll()
+        # A Notify it sent would have been queued before it exited (and the
+        # log check below doesn't depend on timing at all).
+        _pump(GLib, lambda: True, 0)
+        result["quiet_notifies"] = len(server.notifies()) - before
+        result["quiet_logged"] = has(quiet_lines, "Notifications are off (--no-notifications)") and not has(
+            quiet_lines, "Notification: ")
+        result["lines"] = lines + quiet_lines
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    return result
+
+
 def _helper_lifecycle():
     import gi
     gi.require_version("Gio", "2.0")
@@ -637,14 +878,15 @@ def _helper_main(argv):
     if argv[0] == "fake-tray":
         return _fake_tray(argv[1:])
     helpers = {"systemd": _helper_systemd, "open-folder": _helper_open_folder, "sni": _helper_sni,
-               "lifecycle": _helper_lifecycle}
+               "lifecycle": _helper_lifecycle, "notifications": _helper_notifications,
+               "demo-notification": _helper_demo_notification}
     # The helper must only ever see the private bus and display it was given.
     for name in ("INVOCATION_ID", "WAYLAND_DISPLAY"):
         os.environ.pop(name, None)
     if argv[0] != "sni":
         os.environ.pop("DISPLAY", None)
     try:
-        result = helpers[argv[0]]()
+        result = helpers[argv[0]](*argv[1:])
     except Exception as exc:
         import traceback
         traceback.print_exc()

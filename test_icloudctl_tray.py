@@ -322,6 +322,55 @@ class TrayCommandTests(unittest.TestCase):
         self.assertEqual(self.icloudctl("tray", "enable").returncode, 0)
         self.assertEqual((self.read(self.unit_file), self.read(self.autostart)), first)
 
+    # -- notifications --------------------------------------------------------------------
+
+    def test_enable_without_notifications(self):
+        self.write(self.manager_env, "DISPLAY=:0\n")
+        result = self.icloudctl("tray", "enable", "--no-notifications", FAKE_BUS_NAMES="org.kde.StatusNotifierWatcher")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.read(self.unit_file), UNIT_TEMPLATE.format(
+            exec_start=self.expected_exec_start() + " --no-notifications"))
+        line = [line for line in self.read(self.unit_file).splitlines() if line.startswith("ExecStart=")][0]
+        self.assertEqual(systemd_words(line[len("ExecStart="):])[-1], "--no-notifications")
+        self.assertIn("Notifications are off; ./icloudctl tray enable turns them back on.", result.stdout)
+        # No hint about a missing notification server: none is needed.
+        self.assertNotIn("No notification server", result.stdout)
+        result = self.icloudctl("tray", "status", FAKE_BUS_NAMES="org.kde.StatusNotifierWatcher")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Notifications: off (./icloudctl tray enable turns them on)", result.stdout)
+        self.assertNotIn("runs another checkout", result.stdout)
+        self.assertIn("NOTE: status icon notifications are off", self.icloudctl("doctor").stdout)
+        # Plain 'tray enable' turns them back on.
+        self.icloudctl("tray", "enable")
+        self.assertEqual(self.read(self.unit_file), UNIT_TEMPLATE.format(exec_start=self.expected_exec_start()))
+        self.assertIn("Notifications: OK", self.icloudctl("tray", "status").stdout)
+
+    def test_init_keeps_notifications_off(self):
+        venv = os.path.join(self.repo, ".venv", "bin")
+        self.write(os.path.join(venv, "pip"), LOGGING_STUB, executable=True)
+        for name in ("requirements.txt", "config.example.yaml"):
+            self.write(os.path.join(self.repo, name), "")
+        self.icloudctl("tray", "enable", "--no-notifications")
+        text = self.read(self.unit_file).replace(self.repo.replace("%", "%%"), "/srv/old checkout")
+        self.write(self.unit_file, text)
+        result = self.icloudctl("init")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.read(self.unit_file), UNIT_TEMPLATE.format(
+            exec_start=self.expected_exec_start() + " --no-notifications"))
+        os.remove(self.unit_file)
+        self.icloudctl("tray", "enable")
+        self.icloudctl("init")
+        self.assertNotIn("--no-notifications", self.read(self.unit_file))
+
+    def test_run_keeps_notifications_off(self):
+        self.icloudctl("tray", "enable", "--no-notifications")
+        os.remove(self.events_file)
+        self.icloudctl("tray", "run", "--demo", "failed")
+        self.assertIn("tray-python -sEu %s/tray.py --demo failed --no-notifications" % self.repo, self.events())
+        os.remove(self.events_file)
+        self.icloudctl("tray", "run", "--no-notifications")
+        self.assertIn("tray-python -sEu %s/tray.py --no-notifications" % self.repo, self.events())
+
     # -- disable ----------------------------------------------------------------------
 
     def test_disable_stops_and_removes_both_files(self):

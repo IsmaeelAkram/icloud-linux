@@ -1659,6 +1659,7 @@ def _derive_state(snapshot, unit, now_mono, history, now, reauth, is_alive):
         return _state(
             "keeps_stopping", 3, ERROR_ICON, "iCloud Drive keeps stopping",
             "It restarted %d times in 10 minutes%s." % (len(history.restarts), exit_text), attention=True,
+            count=len(history.restarts),
         )
     if unit is not None:
         if sub in AUTO_RESTART_SUBSTATES:
