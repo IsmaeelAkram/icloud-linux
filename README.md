@@ -30,6 +30,7 @@ Important behavior:
 - Restarts reuse the existing cache instead of starting from zero.
 - If you open a file before it has finished hydrating, that file is downloaded first and then served locally.
 - Failed warmup downloads are retried automatically with backoff.
+- If a file or folder is deleted in iCloud while it has local changes that have not been uploaded yet, those changes are kept and uploaded. A deleted folder is created again to hold them; anything in it without local changes is removed.
 - If a path changed both locally and remotely, the local version is preserved as a conflict copy instead of being silently overwritten.
 - With `auto_sync: false`, the driver starts and mounts immediately without spawning background polling threads. Run `icloudctl sync` when you want a fresh pull from iCloud.
 
@@ -332,6 +333,12 @@ Normal activity with `auto_sync: false` will show the reconcile pass at startup 
 ```
 
 This reports how many files are already local vs need downloading, without downloading anything.
+
+### The logs say "Remote crawl incomplete"
+
+Some folders could not be listed during a remote refresh, for example because of a network error or a timeout. Changes found in the folders that were listed are still applied, but remote deletions are skipped until a refresh lists every folder, so a failed listing never removes files from the local cache. If the failure was temporary, nothing needs to be done: the next complete refresh applies any deletions that were held back.
+
+If the warning appears on every refresh, a folder fails to list every time. The `Failed to enumerate` or `Timed out enumerating` lines name it, and so does the `Remote metadata crawl incomplete` line. Until that folder can be listed, files deleted on other devices stay in the local cache. Folders under `exclude_paths` are still listed, so an excluded folder can cause this too.
 
 ## Notes
 

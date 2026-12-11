@@ -17,7 +17,7 @@ import threading
 import time
 from contextlib import closing
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 import fuse
 import yaml
@@ -289,6 +289,25 @@ class SyncState:
                 """
             ).fetchall()
         return [self._decode_entry(dict(row)) for row in rows]
+
+    def has_unsynced_descendants(self, path):
+        """Return True if anything below *path* has local changes not yet uploaded.
+
+        Local deletions (tombstones) don't count.
+        """
+        prefix = path.rstrip("/") + "/"
+        with self.lock:
+            # substr() rather than LIKE, which would treat "_" and "%" in
+            # folder names as wildcards and ignore case.
+            row = self.conn.execute(
+                """
+                SELECT 1 FROM entries
+                WHERE dirty = 1 AND tombstone = 0 AND substr(path, 1, ?) = ?
+                LIMIT 1
+                """,
+                (len(prefix), prefix),
+            ).fetchone()
+        return row is not None
 
     def mark_hydrated(self, path, local_sha256=None, size=None, mtime=None):
         with self.lock:
@@ -724,7 +743,22 @@ class LocalMirror:
         return sha256_file(self.local_path(path))
 
 
+class RemoteCrawlError(RuntimeError):
+    """The crawl could not read the remote root, so nothing from it may be applied."""
+
+
+class CrawlAborted(RuntimeError):
+    """The crawl stopped before it finished (for example because the engine is stopping)."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class ICloudSyncEngine:
+    # How long the remote crawl waits for one folder listing before skipping it.
+    CRAWL_FOLDER_TIMEOUT_SECONDS = 60
+
     def __init__(
         self,
         api,
@@ -791,8 +825,26 @@ class ICloudSyncEngine:
                 self._schedule_all_unhydrated()
         else:
             self.logger.info("Persistent cache not initialized yet; performing first remote crawl")
-            self.initial_scan()
-            if self.warmup_mode == "background":
+            first_crawl_ok = True
+            try:
+                self.initial_scan()
+            except CrawlAborted as exc:
+                # A stop was requested: start nothing.
+                self.logger.info("First remote crawl stopped: %s", exc)
+                return
+            except Exception:
+                # Exiting here makes systemd restart the service, which signs
+                # in to Apple again every RestartSec (15s) for as long as the
+                # crawl keeps failing. Keep running with what was applied.
+                first_crawl_ok = False
+                self.logger.exception(
+                    "First remote crawl failed; %s",
+                    "the background refresh will retry it"
+                    if self.auto_sync
+                    else "auto_sync is off, so restart the service to retry it",
+                )
+            # A failed crawl that applied nothing leaves nothing to warm up.
+            if self.warmup_mode == "background" and (first_crawl_ok or self.state.count_entries()):
                 self._schedule_all_unhydrated()
         if self.auto_sync:
             self._start_background_threads()
@@ -834,8 +886,9 @@ class ICloudSyncEngine:
 
     def initial_scan(self):
         crawl_started_at = int(time.time())
-        snapshot = self._crawl_remote_snapshot()
-        self._apply_remote_snapshot(snapshot, crawl_started_at=crawl_started_at)
+        crawl = {}
+        snapshot = self._crawl_remote_snapshot(result=crawl)
+        self._apply_remote_snapshot(snapshot, crawl_started_at=crawl_started_at, crawl=crawl)
 
     def _reconcile_persistent_cache(self):
         entries = self.state.list_entries()
@@ -961,30 +1014,64 @@ class ICloudSyncEngine:
             self.state.mark_hydrated(path, checksum, stats.st_size, int(stats.st_mtime))
             self._log_sync("hydrate-complete", level=logging.INFO, path=path, source="remote", size=stats.st_size)
 
-    def _crawl_remote_snapshot(self):
+    def _crawl_remote_snapshot(self, result=None):
+        """Return {drivewsid: meta} for every remote entry the crawl could list.
+
+        If *result* is a dict it is filled with a summary of the crawl. Its
+        "complete" key is False when a folder below the root could not be
+        listed: entries missing from such a snapshot may still exist remotely.
+        Raises RemoteCrawlError if the root cannot be read or listed, and
+        CrawlAborted if the engine stops during the crawl.
+        """
+        crawl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
+        try:
+            return self._crawl_folders(crawl_executor, result)
+        finally:
+            # Don't wait: a listing that timed out may still be running.
+            try:
+                crawl_executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                crawl_executor.shutdown(wait=False)
+
+    def _crawl_folders(self, crawl_executor, result):
         self.logger.info("Starting remote metadata crawl")
         snapshot = {}
         queue = deque()
-        root = self.api.drive.root
+        try:
+            root = self.api.drive.root
+        except Exception as exc:
+            raise RemoteCrawlError(f"Could not read the iCloud Drive root: {exc}") from exc
         queue.append((root, "/"))
         started_at = time.time()
         last_progress_log = started_at
         scanned_folders = 0
-        _crawl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
-        FOLDER_TIMEOUT = 60  # seconds per folder before giving up
+        failed_folders = []
+        FOLDER_TIMEOUT = self.CRAWL_FOLDER_TIMEOUT_SECONDS
 
         while queue:
+            if self.stop_event.is_set():
+                raise CrawlAborted("stopping")
             node, path = queue.popleft()
             scanned_folders += 1
             try:
-                future = _crawl_executor.submit(node.get_children, True)
+                future = crawl_executor.submit(node.get_children, True)
                 children = future.result(timeout=FOLDER_TIMEOUT)
-            except TimeoutError:
+            except (TimeoutError, FuturesTimeoutError) as exc:
+                # Before Python 3.11, Future.result() raises
+                # concurrent.futures.TimeoutError, not the builtin TimeoutError.
+                if path == "/":
+                    raise RemoteCrawlError(
+                        f"Timed out listing the iCloud Drive root after {FOLDER_TIMEOUT}s"
+                    ) from exc
+                failed_folders.append(path)
                 self.logger.warning(
                     "Timed out enumerating %s after %ss — skipping folder", path, FOLDER_TIMEOUT
                 )
                 continue
             except Exception as exc:
+                if path == "/":
+                    raise RemoteCrawlError(f"Could not list the iCloud Drive root: {exc}") from exc
+                failed_folders.append(path)
                 self.logger.error("Failed to enumerate %s: %s", path, exc)
                 continue
 
@@ -1020,15 +1107,40 @@ class ICloudSyncEngine:
                 )
                 last_progress_log = now
 
-        self.logger.info(
-            "Remote metadata crawl complete: %s entries across %s folders in %.1fs",
-            len(snapshot),
-            scanned_folders,
-            time.time() - started_at,
-        )
+        if result is not None:
+            result.update(
+                complete=not failed_folders,
+                folders=scanned_folders,
+                folders_failed=len(failed_folders),
+                entries=len(snapshot),
+            )
+        if failed_folders:
+            named = ", ".join(failed_folders[:3])
+            if len(failed_folders) > 3:
+                named += " and %s more" % (len(failed_folders) - 3)
+            self.logger.warning(
+                "Remote metadata crawl incomplete: %s of %s folders could not be listed: %s (%s entries in %.1fs)",
+                len(failed_folders),
+                scanned_folders,
+                named,
+                len(snapshot),
+                time.time() - started_at,
+            )
+        else:
+            self.logger.info(
+                "Remote metadata crawl complete: %s entries across %s folders in %.1fs",
+                len(snapshot),
+                scanned_folders,
+                time.time() - started_at,
+            )
         return snapshot
 
-    def _apply_remote_snapshot(self, snapshot, crawl_started_at=None):
+    def _apply_remote_snapshot(self, snapshot, crawl_started_at=None, crawl=None):
+        """Apply a snapshot from _crawl_remote_snapshot() to the local cache.
+
+        *crawl* is the summary that crawl filled in. Remote deletions are
+        applied only if it says the crawl was complete (or is not given).
+        """
         remote_ids = set(snapshot.keys())
 
         for meta in snapshot.values():
@@ -1049,11 +1161,29 @@ class ICloudSyncEngine:
 
             self._refresh_clean_entry(existing, meta)
 
+        if crawl is not None and not crawl.get("complete", True):
+            # Anything under a folder that could not be listed is missing from
+            # the snapshot but may still exist remotely. Only a complete crawl
+            # can show that an entry was deleted.
+            self.logger.warning(
+                "Remote crawl incomplete (%s of %s folders could not be listed); "
+                "skipping remote deletions until a complete crawl",
+                crawl.get("folders_failed"),
+                crawl.get("folders"),
+            )
+            return
+
         for entry in self.state.list_entries():
             remote_id = entry["remote_drivewsid"]
             if not remote_id or remote_id in remote_ids:
                 continue
             if entry["dirty"]:
+                if entry["tombstone"]:
+                    # Deleted here too, so there is nothing to upload. Clearing
+                    # its remote identity would turn it into a new item instead.
+                    self.logger.info("Deleted both locally and remotely: %s", entry["path"])
+                    self.state.remove_entry(entry["path"])
+                    continue
                 self.logger.warning("Remote deleted dirty path %s; keeping local copy for upload", entry["path"])
                 self.state.clear_remote_identity(entry["path"])
                 continue
@@ -1067,6 +1197,17 @@ class ICloudSyncEngine:
                     "Keeping %s because it synced during the remote crawl",
                     entry["path"],
                 )
+                continue
+            if self._is_directory_type(entry["type"]) and self.state.has_unsynced_descendants(entry["path"]):
+                # Removing the folder would delete those changes with it. Keep
+                # it without its remote identity, so the upload pass creates it
+                # again. This loop handles the entries inside it one by one.
+                self.logger.warning(
+                    "Remote deleted folder %s, which contains local changes that have not been uploaded; "
+                    "keeping it so they can be uploaded",
+                    entry["path"],
+                )
+                self.state.clear_remote_identity(entry["path"])
                 continue
             self.logger.info("Removing clean path deleted remotely: %s", entry["path"])
             self.mirror.remove_tree(entry["path"])
@@ -1308,9 +1449,17 @@ class ICloudSyncEngine:
         try:
             self._log_sync("refresh-start", reason=reason)
             crawl_started_at = int(time.time())
-            snapshot = self._crawl_remote_snapshot()
-            self._apply_remote_snapshot(snapshot, crawl_started_at=crawl_started_at)
-            self._log_sync("refresh-complete", reason=reason)
+            crawl = {}
+            snapshot = self._crawl_remote_snapshot(result=crawl)
+            self._apply_remote_snapshot(snapshot, crawl_started_at=crawl_started_at, crawl=crawl)
+            self._log_sync(
+                "refresh-complete",
+                reason=reason,
+                complete=crawl.get("complete"),
+                folders_failed=crawl.get("folders_failed"),
+            )
+        except CrawlAborted as exc:
+            self.logger.info("Remote refresh stopped (%s): %s", reason, exc)
         except Exception as exc:
             self.logger.error("Remote refresh failed (%s): %s", reason, exc)
 
