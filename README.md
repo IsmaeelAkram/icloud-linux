@@ -283,12 +283,20 @@ Run:
 
 ### Authentication expired
 
-Run:
+When Apple ends the web session, the log shows one warning like this:
+
+```text
+iCloud session expired (Authentication required for Account. (421) during download /Documents/report.pdf): downloads and uploads are paused until it is valid again. Run './icloudctl auth' then './icloudctl restart'.
+```
+
+Files that are already downloaded stay readable. Run:
 
 ```bash
 ./icloudctl auth
 ./icloudctl restart
 ```
+
+Downloads and uploads also resume by themselves if a later request to iCloud succeeds; with `auto_sync: true` the scheduled refresh keeps checking. With `auto_sync: false` nothing checks on a timer, so they resume after a successful open of a file that isn't downloaded yet, `icloudctl sync`, or a restart.
 
 ### Service starts but auth fails silently (unauthenticated mode)
 
