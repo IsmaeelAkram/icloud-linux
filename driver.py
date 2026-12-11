@@ -834,7 +834,7 @@ class SyncState:
         return entry
 
 
-# write_atomic_bytes() and write_atomic_stream() write to a temporary file in
+# write_atomic_bytes() and write_atomic_chunks() write to a temporary file in
 # <cache_dir>/tmp and then move it into the mirror. A process killed in
 # between leaves the file behind, and LocalMirror removes those at startup.
 # Older versions used mkstemp()'s default names. cache_dir is configurable,
@@ -1087,6 +1087,10 @@ class ICloudSyncEngine:
         self.revalidate_ttl_seconds = max(0, int(revalidate_ttl_seconds))
         self.revalidate_timeout_seconds = max(1, int(revalidate_timeout_seconds))
         self.revalidated_at = {}
+        # {drivewsid: when} for remote items this driver deleted or replaced, or
+        # saw replaced. A crawl that was already running may have listed them.
+        self.retired_remote_ids = {}
+        self.retired_lock = threading.Lock()
         self.revalidate_lock = threading.Lock()
         self.revalidate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-revalidate")
 
@@ -1401,6 +1405,7 @@ class ICloudSyncEngine:
                     old_drivewsid=fresh["remote_drivewsid"],
                     new_drivewsid=meta["remote_drivewsid"],
                 )
+                self._retire_remote_id(fresh["remote_drivewsid"])
             changed = (
                 replaced
                 or fresh["remote_etag"] != meta["remote_etag"]
@@ -1427,7 +1432,9 @@ class ICloudSyncEngine:
                     "dirty": False,
                     "tombstone": False,
                     "local_sha256": None,
-                    "last_synced_at": fresh.get("last_synced_at"),
+                    # A crawl already running can't know the new item id, and
+                    # must not take that for a remote deletion.
+                    "last_synced_at": int(time.time()) if replaced else fresh.get("last_synced_at"),
                     "synced_path": path,
                 }
             )
@@ -1578,31 +1585,105 @@ class ICloudSyncEngine:
             )
         return snapshot
 
+    def _retire_remote_id(self, remote_drivewsid):
+        """Note that a remote item id is gone, for a crawl that may have listed it before."""
+        if remote_drivewsid:
+            with self.retired_lock:
+                self.retired_remote_ids[remote_drivewsid] = time.time()
+
+    def _retired_since(self, crawl_started_at):
+        """Return the ids retired since that crawl started, and forget older ones."""
+        if crawl_started_at is None:
+            return set()
+        with self.retired_lock:
+            self.retired_remote_ids = {
+                remote_id: when
+                for remote_id, when in self.retired_remote_ids.items()
+                if when >= crawl_started_at
+            }
+            return set(self.retired_remote_ids)
+
+    def _stale_listing_reason(self, meta, existing, retired, skipped_dirs, crawl_started_at):
+        """Say why a crawl's *meta* is older than what is already known, or return None.
+
+        A crawl can take hours. An upload replaces the remote item, so a listing
+        from before it names an item that no longer exists; applying it would
+        swap the good local copy for a placeholder that can't be downloaded.
+        """
+        if crawl_started_at is None:
+            return None
+        if meta["remote_drivewsid"] in retired:
+            return "replaced-or-deleted"
+
+        def synced_since(entry):
+            return (entry.get("last_synced_at") or 0) >= crawl_started_at
+
+        if existing is not None:
+            if not existing["dirty"] and existing["path"] != meta["path"] and synced_since(existing):
+                return "moved"
+            return None
+        parent = os.path.dirname(meta["path"])
+        while parent and parent != "/":
+            if parent in skipped_dirs:
+                return "parent-moved-or-deleted"
+            parent = os.path.dirname(parent)
+        path_entry = self.state.get_entry(meta["path"])
+        if path_entry and not path_entry["dirty"] and path_entry["remote_drivewsid"] and synced_since(path_entry):
+            return "path-synced"
+        return None
+
     def _apply_remote_snapshot(self, snapshot, crawl_started_at=None, crawl=None):
         """Apply a snapshot from _crawl_remote_snapshot() to the local cache.
 
         *crawl* is the summary that crawl filled in. Remote deletions are
         applied only if it says the crawl was complete (or is not given).
+
+        Listings made out of date by a sync since *crawl_started_at* are
+        skipped; the next crawl sees the current state.
+
+        Returns what changed: counts of entries added, changed, removed and
+        detached (kept without their remote identity) and conflicts, plus
+        "samples", the names of up to three of them.
         """
         remote_ids = set(snapshot.keys())
+        applied = {"added": 0, "changed": 0, "removed": 0, "detached": 0, "conflicts": 0, "samples": []}
 
+        def count(kind, path):
+            applied[kind] += 1
+            if len(applied["samples"]) < 3:
+                applied["samples"].append(os.path.basename(path))
+
+        skipped_dirs = set()
         for meta in snapshot.values():
             existing = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
+            # Looked up for each entry: uploads continue while this loop runs.
+            stale = self._stale_listing_reason(
+                meta, existing, self._retired_since(crawl_started_at), skipped_dirs, crawl_started_at
+            )
+            if stale:
+                if self._is_directory_type(meta["type"]):
+                    skipped_dirs.add(meta["path"])
+                self._log_sync("remote-stale-skipped", path=meta["path"], reason=stale)
+                continue
             if existing and existing["dirty"] and self._entry_conflicts(existing, meta):
                 self._resolve_conflict(existing)
+                applied["conflicts"] += 1
                 existing = None
 
             if existing is None:
                 path_entry = self.state.get_entry(meta["path"])
                 if path_entry and path_entry["dirty"]:
                     self._resolve_conflict(path_entry)
+                    applied["conflicts"] += 1
                 self._materialize_remote_entry(meta)
+                count("added", meta["path"])
                 continue
 
             if existing["dirty"]:
                 continue
 
-            self._refresh_clean_entry(existing, meta)
+            if self._refresh_clean_entry(existing, meta):
+                count("changed", meta["path"])
 
         if crawl is not None and not crawl.get("complete", True):
             # Anything under a folder that could not be listed is missing from
@@ -1614,7 +1695,7 @@ class ICloudSyncEngine:
                 crawl.get("folders_failed"),
                 crawl.get("folders"),
             )
-            return
+            return applied
 
         for entry in self.state.list_entries():
             remote_id = entry["remote_drivewsid"]
@@ -1631,6 +1712,7 @@ class ICloudSyncEngine:
                     continue
                 self.logger.warning("Remote deleted dirty path %s; keeping local copy for upload", entry["path"])
                 self.state.clear_remote_identity(entry["path"])
+                applied["detached"] += 1
                 continue
             synced_at = entry.get("last_synced_at")
             if (
@@ -1653,10 +1735,13 @@ class ICloudSyncEngine:
                     entry["path"],
                 )
                 self.state.clear_remote_identity(entry["path"])
+                applied["detached"] += 1
                 continue
             self.logger.info("Removing clean path deleted remotely: %s", entry["path"])
             self.mirror.remove_tree(entry["path"])
             self.state.remove_subtree(entry["path"])
+            count("removed", entry["path"])
+        return applied
 
     def _materialize_remote_entry(self, meta):
         local_path = meta["path"]
@@ -1686,8 +1771,10 @@ class ICloudSyncEngine:
             self._schedule_download(local_path)
 
     def _refresh_clean_entry(self, entry, meta):
+        """Bring a clean entry up to date with *meta*; return True if it was renamed or changed."""
         oldpath = entry["path"]
         newpath = meta["path"]
+        renamed = oldpath != newpath
         if oldpath != newpath and self.mirror.exists(oldpath):
             self._log_sync("remote-rename", path=oldpath, target_path=newpath, entry_type=meta["type"])
             self.mirror.rename_path(oldpath, newpath)
@@ -1711,7 +1798,7 @@ class ICloudSyncEngine:
                     "synced_path": newpath,
                 }
             )
-            return
+            return renamed
 
         should_replace = (
             entry is None
@@ -1743,6 +1830,7 @@ class ICloudSyncEngine:
         )
         if not hydrated:
             self._schedule_download(newpath)
+        return renamed or should_replace
 
     def _resolve_conflict(self, entry):
         if self.conflict_mode != "copy":
@@ -2133,6 +2221,7 @@ class ICloudSyncEngine:
                 # ~30 days, like deleting on a Mac or iCloud.com) rather than
                 # deleting permanently.
                 node.move_to_trash()
+                self._retire_remote_id(entry["remote_drivewsid"])
             except Exception as exc:
                 self._note_api_error(exc, "delete", entry["path"])
                 self.logger.error("Failed moving remote path %s to iCloud trash: %s", entry["path"], exc)
@@ -2195,6 +2284,7 @@ class ICloudSyncEngine:
                     self._node_from_entry(entry).delete()
                 except Exception:
                     pass
+                self._retire_remote_id(entry["remote_drivewsid"])
 
             upload_started = time.monotonic()
             with open(self.mirror.local_path(entry["path"]), "rb") as handle:
