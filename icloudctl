@@ -22,6 +22,18 @@ reject_control_chars() {
   fi
 }
 
+reject_credential_control_chars() {
+  local label="$1"
+  local value="$2"
+  reject_control_chars "$label" "$value"
+  # Tabs are fine inside a double-quoted YAML string; other control
+  # characters would leave config.yaml unparseable.
+  if [[ "${value//$'\t'/}" =~ [[:cntrl:]] ]]; then
+    echo "$label must not contain control characters"
+    exit 1
+  fi
+}
+
 systemd_quote_arg() {
   local value="$1"
   reject_control_chars "systemd argument" "$value"
@@ -152,32 +164,68 @@ cmd_init() {
   echo "Next: ./icloudctl auth"
 }
 
+yaml_quote() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  printf '"%s"' "$value"
+}
+
+# Rewrite only the top-level username: and password: entries of config.yaml and
+# append any that are missing. Indented lines under a rewritten key continue its
+# old value (a block scalar, a value on the next line or a wrapped long value)
+# and are dropped, with any blank lines between them; blank lines after the old
+# value are kept. The values reach awk through the environment, never through
+# the program text. The result replaces the file atomically, with mode 0600.
+set_config_credentials() {
+  local username_yaml password_yaml target tmp
+  username_yaml="$(yaml_quote "$1")"
+  password_yaml="$(yaml_quote "$2")"
+  # Follow a symlinked config.yaml so mv replaces its target, not the link.
+  target="$(readlink -f "$CONFIG_FILE")"
+  if ! tmp="$(umask 077 && mktemp "$target.XXXXXX")"; then
+    echo "Could not create a temporary file next to $CONFIG_FILE; it was left unchanged."
+    exit 1
+  fi
+  # Remove the temp file if the update fails or is interrupted. The path is
+  # expanded now because local variables may be gone when the EXIT trap runs.
+  trap "rm -f $(printf '%q' "$tmp")" EXIT
+  if ! ICLOUD_USERNAME_YAML="$username_yaml" ICLOUD_PASSWORD_YAML="$password_yaml" awk '
+    skip && /^[ \t]*$/ { blanks = blanks $0 "\n"; next }
+    skip && /^[ \t]/ { blanks = ""; next }
+    skip { printf "%s", blanks; blanks = ""; skip = 0 }
+    /^username[ \t]*:/ { print "username: " ENVIRON["ICLOUD_USERNAME_YAML"]; seen_username = 1; skip = 1; next }
+    /^password[ \t]*:/ { print "password: " ENVIRON["ICLOUD_PASSWORD_YAML"]; seen_password = 1; skip = 1; next }
+    { print }
+    END {
+      printf "%s", blanks
+      if (!seen_username) print "username: " ENVIRON["ICLOUD_USERNAME_YAML"]
+      if (!seen_password) print "password: " ENVIRON["ICLOUD_PASSWORD_YAML"]
+    }' "$target" > "$tmp" || [[ ! -s "$tmp" ]] || ! mv -f "$tmp" "$target"; then
+    echo "Could not update $CONFIG_FILE; it was left unchanged."
+    exit 1
+  fi
+  trap - EXIT
+}
+
 cmd_configure() {
   ensure_dirs
-  create_config_if_missing
-  local email="${1:-}"
+  local email="${1:-}" password
   if [[ -z "$email" ]]; then
     read -r -p "Apple ID email: " email
   fi
-  read -r -s -p "Apple ID password (input hidden): " password
+  reject_credential_control_chars "Apple ID" "$email"
+  IFS= read -r -s -p "Apple ID password (input hidden): " password
   echo
-  cat > "$CONFIG_FILE" <<EOF
-username: "$email"
-password: "$password"
-cache_dir: "$CACHE_DIR"
-warmup_mode: "background"
-conflict_mode: "copy"
-upload_interval_seconds: 30
-remote_refresh_interval_seconds: 300
-warmup_workers: 1
-cookie_dir: "$CONFIG_DIR/cookies"
-fuse_options:
-  allow_other: false
-  ro: false
-  nonempty: true
-EOF
-  chmod 600 "$CONFIG_FILE"
-  echo "Wrote $CONFIG_FILE"
+  reject_credential_control_chars "Apple ID password" "$password"
+  if [[ -f "$CONFIG_FILE" ]]; then
+    set_config_credentials "$email" "$password"
+    echo "Updated Apple ID and password in $CONFIG_FILE; other settings were kept."
+  else
+    create_config_if_missing >/dev/null
+    set_config_credentials "$email" "$password"
+    echo "Created $CONFIG_FILE from config.example.yaml with your Apple ID and password."
+  fi
 }
 
 cmd_auth() {
@@ -284,7 +332,7 @@ Usage: ./icloudctl <command> [args]
 Commands:
   quickstart [mount_dir]   One-command guided setup
   init [mount_dir]         Initialize venv/config/service files
-  configure [email]        Write config.yaml with credentials
+  configure [email]        Set the Apple ID and password in config.yaml
   auth [--force-sms] [--debug] [--accept-terms] [--trust-token TOKEN]
                            Run interactive 2FA bootstrap.
                            --force-sms bypasses push delivery (iOS 26 beta workaround)
