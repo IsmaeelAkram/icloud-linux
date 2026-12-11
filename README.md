@@ -167,7 +167,80 @@ What they do:
 - `hydrate`: blocks until all eligible files (per `sync_paths` / `exclude_paths`) are fully downloaded locally. Use this before copying files to ensure nothing triggers a mid-copy download. `--dry-run` shows what would be downloaded without actually downloading.
 - `sync`: uploads pending local changes, then checks iCloud for changes, and waits for the result (sends SIGUSR1 to the running driver). If something failed it prints the reason (for example `not signed in`, or how many folders in iCloud could not be listed) and exits non-zero. Useful when `auto_sync: false` is set.
 - `clear-cache`: deletes the local mirror and sync database, then rebuilds them on next start
-- `uninstall`: removes the generated user service
+- `uninstall`: removes the generated user service (and the menu bar icon, if it is on)
+- `tray enable|disable|status|logs|run|demo`: the optional menu bar icon; see [Menu bar icon](#menu-bar-icon)
+
+## Menu Bar Icon
+
+An optional icon in the top bar shows what iCloud Drive is doing: up to date, syncing, stopped, sign-in needed, offline, and so on. Its menu says what's going on and offers what helps:
+
+```
+iCloud session expired
+Since 14:02 · downloaded files still open; edits stay on this computer
+Reconnect (restarts iCloud Drive; usually fixes this)
+Sign In Again…
+──
+Open iCloud Drive Folder
+Check iCloud for Changes Now
+View Log…
+──
+Quit Status Icon
+```
+
+- **Open iCloud Drive Folder** (also a middle-click on the icon) opens the folder in your file manager.
+- **Check iCloud for Changes Now** does what `./icloudctl refresh` does: uploads pending changes, then checks iCloud.
+- **Restart** / **Start iCloud Drive** restarts or starts `icloud.service`. **Reconnect** is a restart, which usually renews an expired session without 2FA.
+- **Sign In Again…** and **View Log…** open a terminal running `./icloudctl reauth` or `./icloudctl logs`.
+- **Quit Status Icon** hides the icon until your next login.
+
+Turn it on (Ubuntu 24.04; everything else it needs is already installed):
+
+```bash
+sudo apt install gir1.2-ayatanaappindicator3-0.1
+./icloudctl tray enable
+```
+
+The icon appears right away and at every login. Other commands:
+
+```bash
+./icloudctl tray disable        # remove the icon and its files
+./icloudctl tray status         # enabled? running? can a panel show it? dependencies? what iCloud Drive is doing
+./icloudctl tray logs           # follow the icon's log
+./icloudctl tray demo [NAME]    # show every state (or one) without a running driver; clicks do nothing
+./icloudctl tray run            # run it in this terminal to debug (the background copy is stopped meanwhile)
+```
+
+`make tray-enable` and `make tray-disable` do the same as the first two. `./icloudctl tray demo --list` lists the demo states.
+
+How it runs: `tray enable` writes `~/.config/autostart/icloud-linux-tray.desktop` and a user unit, `~/.config/systemd/user/icloud-tray.service`, which runs `tray.py` with `/usr/bin/python3` (set `ICLOUD_TRAY_PYTHON` to use another Python that has PyGObject). At login the desktop runs the autostart entry, which starts the unit; systemd restarts the icon if it crashes and keeps its log. The autostart entry is the on/off switch, so turning it off in your desktop's startup applications settings turns the icon off too. The icon reads the [status file](#status-file) and asks systemd about `icloud.service`; it never touches the mounted folder itself. If you move this checkout, run `./icloudctl init` (or `./icloudctl tray enable`) again from the new place.
+
+Where it works:
+
+| Desktop | Icon and menu | What to do |
+|---|---|---|
+| Ubuntu 24.04 GNOME, X11 and Wayland (22.04 expected) | yes; Ubuntu's AppIndicator extension is on by default | `sudo apt install gir1.2-ayatanaappindicator3-0.1` |
+| Debian 12/13 GNOME | yes, with the AppIndicator extension | `sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 gnome-shell-extension-appindicator`, log out and back in, then turn on "AppIndicator and KStatusNotifierItem Support" in the Extensions app |
+| Fedora GNOME | yes, with the extension; a left click may wait out a possible double-click | `sudo dnf install python3-gobject gtk3 libayatana-appindicator-gtk3 gnome-shell-extension-appindicator`, log out and back in, then `gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com` |
+| Arch GNOME | same as Fedora | `sudo pacman -S python-gobject gtk3 libayatana-appindicator gnome-shell-extension-appindicator`, then the same steps |
+| openSUSE | as above for its desktop | `sudo zypper install python3-gobject python3-gobject-Gdk typelib-1_0-Gtk-3_0 typelib-1_0-AyatanaAppIndicator3-0_1` |
+| KDE Plasma 5/6 | yes | the packages only |
+| Xfce (with the status tray plugin), MATE, Cinnamon, LXQt, Budgie, COSMIC | yes | the packages only |
+| sway, Hyprland or niri with waybar's tray | yes | niri runs the autostart entry. In sway add `exec <shim>`, in Hyprland `exec-once = <shim>`, where `<shim>` is the `sh -c "…"` command from the autostart entry's `Exec=` line |
+| swaybar | icon only, no menu | use waybar's tray |
+| X11 window managers with a legacy tray (i3bar, polybar, tint2) | probably; untested | the packages only |
+| GNOME without the extension, bare window managers | no | `./icloudctl status` still works |
+
+If something is missing, `./icloudctl tray enable` and `./icloudctl tray status` say what to install for your distribution.
+
+Troubleshooting:
+
+- **No icon.** Run `./icloudctl tray status`. "Panel support: NOT FOUND" means nothing in your session can show tray icons; on GNOME it prints how to install or turn on the AppIndicator extension. After installing the extension, log out and back in. The icon shows up by itself once a panel appears; no restart needed.
+- **The icon disappeared after Quit.** It comes back at your next login, or run `./icloudctl tray enable` to show it now.
+- **A left click takes a moment** on Fedora and Arch: newer libayatana versions wait to see whether it was a double click.
+- **It says "Status icon hit an error".** See `./icloudctl tray logs`; the icon keeps running and recovers on its own when it can.
+- `./icloudctl doctor` also checks the icon: whether it is on, its dependencies, the panel, and that both units point at this checkout.
+
+Privacy: the menu can show iCloud file names (for example a download that is stuck), so keep that in mind when you share your screen. The icon reads only `status.json` and systemd's view of the service; it never reads `config.yaml`, your cookies or the log.
 
 ## Status File
 
