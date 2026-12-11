@@ -1110,7 +1110,8 @@ class ICloudSyncEngine:
                 # A stop was requested: start nothing.
                 self.logger.info("First remote crawl stopped: %s", exc)
                 return
-            except Exception:
+            except Exception as exc:
+                self._note_api_error(exc, "first crawl")
                 # Exiting here makes systemd restart the service, which signs
                 # in to Apple again every RestartSec (15s) for as long as the
                 # crawl keeps failing. Keep running with what was applied.
@@ -1325,6 +1326,9 @@ class ICloudSyncEngine:
             return False
         if not self._path_allowed(path):
             return False
+        if self.auth_expired_since is not None:
+            # Every request fails the same way until the next sign-in.
+            return False
         entry = self.state.get_entry(path)
         if (
             not entry
@@ -1345,6 +1349,7 @@ class ICloudSyncEngine:
 
         parent_path = os.path.dirname(path) or "/"
         name = os.path.basename(path)
+        request_started = time.monotonic()
         try:
             future = self.revalidate_executor.submit(self._refresh_child_meta, parent_path, name)
             meta = future.result(timeout=self.revalidate_timeout_seconds)
@@ -1353,8 +1358,15 @@ class ICloudSyncEngine:
             self._log_sync("revalidate-missing", level=logging.INFO, path=path)
             return False
         except Exception as exc:
-            self._log_sync("revalidate-failed", level=logging.WARNING, path=path, error=str(exc) or type(exc).__name__)
+            category = self._note_api_error(exc, "revalidate", path)
+            self._log_sync(
+                "revalidate-failed",
+                level=logging.DEBUG if category in ("auth", "terms") else logging.WARNING,
+                path=path,
+                error=str(exc) or type(exc).__name__,
+            )
             return False
+        self._note_api_ok(request_started)
 
         with self._path_lock(path):
             fresh = self.state.get_entry(path)
@@ -1982,19 +1994,27 @@ class ICloudSyncEngine:
         """
         self._log_sync("sync-start")
         error = None
-        with self.upload_lock:
-            try:
-                self.sync_dirty_entries()
-            except Exception as exc:
-                self.logger.error("Uploading local changes failed: %s", exc)
-                error = "uploading local changes failed: %s" % short_error(exc)
-            uploads_remaining = self._count_pending_uploads()
+        was_expired = self.auth_expired_since is not None
+        uploads_remaining = self._manual_upload_pass()
+        if isinstance(uploads_remaining, str):
+            error, uploads_remaining = uploads_remaining, self._count_pending_uploads()
         crawl = {}
         # Also False when some folders could not be listed: what is in them
         # was not checked.
         refresh_ok = self._run_remote_refresh("manual", crawl=crawl)
+        if was_expired and self.auth_expired_since is None and uploads_remaining and error is None:
+            # The upload pass was paused by the expired session, and this
+            # refresh found it valid again: upload now rather than report a
+            # failure that a second Sync Now would not have.
+            uploads_remaining = self._manual_upload_pass()
+            if isinstance(uploads_remaining, str):
+                error, uploads_remaining = uploads_remaining, self._count_pending_uploads()
         folders_failed = crawl.get("folders_failed") or 0
         ok = refresh_ok and uploads_remaining == 0 and error is None
+        advice = None
+        if not ok and self.auth_expired_since is not None:
+            error = error or "iCloud session expired"
+            advice = SIGN_IN_ADVICE["reauth_required"]
         self._log_sync(
             "sync-complete",
             level=logging.INFO if ok else logging.WARNING,
@@ -2004,13 +2024,27 @@ class ICloudSyncEngine:
             folders_failed=folders_failed,
             error=error,
         )
-        return {
+        result = {
             "ok": ok,
             "refresh_ok": refresh_ok,
             "uploads_remaining": uploads_remaining,
             "folders_failed": folders_failed,
             "error": error,
         }
+        if advice:
+            result["advice"] = advice
+        return result
+
+    def _manual_upload_pass(self):
+        """Run one upload pass; return the pending count, or an error string."""
+        with self.upload_lock:
+            try:
+                self.sync_dirty_entries()
+            except Exception as exc:
+                self._note_api_error(exc, "upload")
+                self.logger.error("Uploading local changes failed: %s", exc)
+                return "uploading local changes failed: %s" % short_error(exc)
+            return self._count_pending_uploads()
 
     def _count_pending_uploads(self):
         """Count the dirty entries that the uploader would try to sync."""
@@ -2308,7 +2342,10 @@ class ICloudSyncEngine:
 class ICloudFS(Fuse):
     # The startup network wait sleeps and reads the clock through these, so
     # tests can replace them.
-    _sleep = staticmethod(time.sleep)
+    def _sleep(self, seconds):
+        # Ends early when a stop is requested: the control thread, not this
+        # one, receives the stop signal.
+        self.stopping.wait(seconds)
     _monotonic = staticmethod(time.monotonic)
     # Why the last init_icloud() failed: {"reason", "exc_type", "at"}.
     auth_failure = None
@@ -2554,7 +2591,13 @@ class ICloudFS(Fuse):
         engine = self.sync_engine
         if engine is None:
             self.logger.warning("Sync requested, but not signed in to iCloud; nothing to sync")
-            result = {"ok": False, "refresh_ok": False, "uploads_remaining": 0, "error": "not signed in"}
+            result = {
+                "ok": False,
+                "refresh_ok": False,
+                "uploads_remaining": 0,
+                "error": "not signed in",
+                "advice": self._sign_in_advice(),
+            }
         else:
             try:
                 result = engine.run_manual_sync()
@@ -2690,6 +2733,8 @@ class ICloudFS(Fuse):
                     "Can't reach iCloud yet (attempt %s): %s; retrying in %ss", attempt, exc, delay
                 )
                 self._sleep(delay)
+                if self.stopping.is_set():
+                    raise
             attempt += 1
 
     def _is_authenticated(self):
