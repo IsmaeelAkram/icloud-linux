@@ -445,10 +445,52 @@ class FSHookTests(unittest.TestCase):
         fs = self.bare_fs()
         handler = icloud_status.StatusHandler()
         with mock.patch.object(icloud_status, "_sink", handler):
-            fs._log_file_op("write", "/a.txt", size=3)
+            fs._log_file_op("mkdir", "/a", mode="0o755")
             fs._log_file_op("read", "/a.txt", level=logging.DEBUG, size=3)
         items = list(handler.drain())
-        self.assertEqual([(item[2], item[3]) for item in items], [("file-op:write", {"path": "/a.txt", "size": 3})])
+        self.assertEqual([(item[2], item[3]) for item in items], [("file-op:mkdir", {"path": "/a", "mode": "0o755"})])
+
+    def test_writes_set_local_change_at_instead_of_queueing(self):
+        fs = self.bare_fs()
+        quiet = logging.getLogger("icloud-test-quiet")
+        quiet.setLevel(logging.CRITICAL)
+        fs.logger = quiet
+        handler = icloud_status.StatusHandler()
+        before = time.time()
+        with mock.patch.object(icloud_status, "_sink", handler):
+            for index in range(200000):
+                fs._log_file_op("write", "/big.bin", size=4096, offset=index * 4096, written=4096)
+            fs._log_file_op("truncate", "/big.bin", length=0)
+            fs._log_file_op("utime", "/big.bin", atime=1, mtime=1)
+            icloud_status.note("file-sync-complete", {"path": "/big.bin"})
+        self.assertGreaterEqual(fs.local_change_at, before)
+        self.assertEqual(handler.dropped, 0)
+        items = list(handler.drain())
+        self.assertEqual([(item[2], item[3]) for item in items], [("file-sync-complete", {"path": "/big.bin"})])
+
+    def test_refused_and_local_only_writes_are_not_local_changes(self):
+        fs = self.bare_fs()
+        fs._log_file_op("write", level=logging.WARNING, reason="path-policy")
+        fs._log_file_op("utime", "/.Trash/x", level=logging.DEBUG, local_only=True)
+        self.assertIsNone(fs.local_change_at)
+
+
+class ConfigFlagTests(unittest.TestCase):
+    def test_booleans_and_words(self):
+        logger = Mock()
+        for value, expected in ((True, True), (False, False), ("false", False), ("False", False), ("no", False),
+                                ("OFF", False), (" true ", True), ("yes", True), ("on", True)):
+            with self.subTest(value=value):
+                self.assertIs(driver.config_flag({"status_file": value}, "status_file", True, logger), expected)
+        self.assertIs(driver.config_flag({}, "status_file", True, logger), True)
+        logger.warning.assert_not_called()
+
+    def test_anything_else_warns_and_keeps_the_default(self):
+        for value in ("maybe", 0, 1, None, "", ["false"]):
+            with self.subTest(value=value):
+                logger = Mock()
+                self.assertIs(driver.config_flag({"status_file": value}, "status_file", True, logger), True)
+                logger.warning.assert_called_once()
 
 
 # Runs the real driver.main() in a child process with signing in and libfuse
@@ -635,7 +677,7 @@ class MainStatusFileTests(unittest.TestCase):
 SYSTEMCTL_STUB = """#!/bin/sh
 echo "systemctl $*" >> "$FAKE_EVENTS"
 case " $* " in
-  *" show "*) cat "$FAKE_UNIT_PROPERTIES"; exit 0 ;;
+  *" show "*) [ -n "$FAKE_SHOW_FAILS" ] && exit 1; cat "$FAKE_UNIT_PROPERTIES"; exit 0 ;;
   *" status "*) echo "fake systemctl status output"; exit 3 ;;
 esac
 exit 0
@@ -721,11 +763,30 @@ class IcloudctlStatusTests(unittest.TestCase):
         result = self.run_icloudctl("status")
         self.assertTrue(result.stdout.startswith("iCloud Drive: iCloud Drive is running\n"), result.stdout)
 
+    def test_status_without_systemd_or_a_status_file(self):
+        self.env["FAKE_SHOW_FAILS"] = "1"
+        result = self.run_icloudctl("status")
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[:2], ["iCloud Drive: iCloud Drive status unavailable",
+                                     "  Couldn't ask systemd and no status file was found."], result.stdout)
+        self.assertNotIn("status_file", result.stdout)
+
     def test_status_while_reauth_runs(self):
         self.write_status()
-        self.write(os.path.join(self.status_dir, "reauth.pid"), "%d\n" % os.getpid())
+        # A live process that looks like 'bash .../icloudctl reauth'.
+        script = os.path.join(self.root, "icloudctl")
+        self.write(script, "import time\ntime.sleep(60)\n")
+        proc = subprocess.Popen([sys.executable, script, "reauth"], stdin=subprocess.DEVNULL)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        pid_file = os.path.join(self.status_dir, "reauth.pid")
+        self.write(pid_file, "%d\n" % proc.pid)
         result = self.run_icloudctl("status")
         self.assertTrue(result.stdout.startswith("iCloud Drive: Signing in"), result.stdout)
+        # The same pid file naming a process that isn't icloudctl is left over.
+        self.write(pid_file, "%d\n" % os.getpid())
+        result = self.run_icloudctl("status")
+        self.assertTrue(result.stdout.startswith("iCloud Drive: iCloud Drive is up to date"), result.stdout)
 
     def test_doctor_reports_the_status_file(self):
         result = self.run_icloudctl("doctor")

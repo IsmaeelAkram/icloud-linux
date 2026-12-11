@@ -211,7 +211,7 @@ class LifecycleTests(HelperTestCase):
                       result["second"])
         self.assertEqual(result["second_exit"], 0, output)
         # The real mode, with no systemd and no status file on the bus: neutral, still running.
-        self.assertIn("FAKE icon weather-overcast-symbolic iCloud Drive: iCloud Drive is running ACTIVE",
+        self.assertIn("FAKE icon weather-overcast-symbolic iCloud Drive: iCloud Drive status unavailable ACTIVE",
                       result["real"])
         self.assertEqual(result["real_exit"], 0, output)
         self.assertTrue(any("panel shows the icon" in line for line in result["real"]), output)
@@ -674,8 +674,15 @@ def _helper_notifications(capabilities):
     if not _pump(GLib, lambda: slot["id"] and not slot["busy"]):
         return {"error": "no Notify reply", "calls": server.calls}
     first = slot["id"]
-    # Another program's notification, then this one's token and button.
+    # Another program's notification, a program that isn't the server, then
+    # this one's token and button.
     server.emit("ActionInvoked", "(us)", (first + 50, "accept_terms"))
+    impostor = _client_connection(Gio)
+    impostor.emit_signal(None, "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                         "ActivationToken", GLib.Variant("(us)", (first, "impostor-token")))
+    impostor.emit_signal(None, "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                         "ActionInvoked", GLib.Variant("(us)", (first, "accept_terms")))
+    impostor.flush_sync(None)
     server.emit("ActivationToken", "(us)", (first, "token-1"))
     server.emit("ActionInvoked", "(us)", (first, "accept_terms"))
     _pump(GLib, lambda: actions)

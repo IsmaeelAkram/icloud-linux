@@ -45,6 +45,13 @@ UNIT_NAME = "icloud.service"
 TICK_SECONDS = 1.0
 HEARTBEAT_SECONDS = 5.0
 QUEUE_LIMIT = 50000
+# The last this many queue entries are kept for events that clear problems or
+# add an activity row (see _PRIORITY_EVENTS), so a flood of other events can't
+# crowd them out.
+QUEUE_RESERVED = 5000
+# How long stop() waits for a tick in progress before it writes the final
+# snapshot from the last one.
+STOP_LOCK_SECONDS = 1.5
 MAX_TRANSFERS = 10
 MAX_ACTIVITY = 30
 MAX_PROBLEMS = 20
@@ -148,6 +155,11 @@ _CLEARS = {
     "delete-complete": ("delete",),
     "move-complete": ("move",),
 }
+# Rare events that clear problems or add activity rows: they get the queue's
+# reserved space (StatusHandler).
+_PRIORITY_EVENTS = frozenset(_CLEARS) | frozenset(("revalidate-refreshed", "conflict"))
+# High-rate file operations: the driver doesn't queue these (ICloudFS.local_change_at).
+UNQUEUED_FILE_OPS = ("write", "truncate", "utime")
 UNIT_PROPERTIES = (
     "LoadState",
     "ActiveState",
@@ -281,18 +293,24 @@ class StatusHandler(logging.Handler):
     Attached to the 'icloud' logger, it takes log records that carry an
     icloud_event; note() and note_error() push to it directly. Neither ever
     blocks or raises. Past QUEUE_LIMIT entries, events are counted in
-    *dropped* and discarded.
+    *dropped* and discarded; the last *reserved* entries take only the
+    events in _PRIORITY_EVENTS.
+
+    High-rate file operations (write, truncate, utime) never come here: the
+    driver records them in ICloudFS.local_change_at instead.
     """
 
-    def __init__(self, limit=QUEUE_LIMIT):
+    def __init__(self, limit=QUEUE_LIMIT, reserved=QUEUE_RESERVED):
         super().__init__(level=logging.INFO)
         self.queue = queue.SimpleQueue()
         self.limit = limit
+        self.reserved = min(reserved, limit)
         self.dropped = 0
 
     def push(self, item):
         try:
-            if self.queue.qsize() >= self.limit:
+            size = self.queue.qsize()
+            if size >= self.limit or (size >= self.limit - self.reserved and not _is_priority(item)):
                 self.dropped += 1
                 return
             self.queue.put_nowait(item)
@@ -327,11 +345,20 @@ class StatusHandler(logging.Handler):
             yield item
 
 
+def _is_priority(item):
+    try:
+        return item[0] == "event" and item[2] in _PRIORITY_EVENTS
+    except Exception:
+        return False
+
+
 # -- Driver side: the publisher ---------------------------------------------------
 
 
 _CONTROL_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+# A URL's path and query can carry account ids (dsid=...): keep only its host.
+_URL = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)(?:[^\s/?#@]*@)?([^\s/?#:]+)(?::\d+)?([/?#]\S*)?")
 
 
 def strip_controls(text):
@@ -343,9 +370,9 @@ def sanitize_summary(text, apple_id=None, limit=SUMMARY_LIMIT):
     """Return an error message as one short, safe line for status.json.
 
     Cut at the first " {" or "<html" (pyicloud appends response bodies), with
-    whitespace collapsed, control and bidi characters removed, the configured
-    Apple ID replaced with "<apple-id>" and any other e-mail address with
-    "<email>", and at most *limit* characters.
+    whitespace collapsed, control and bidi characters removed, URLs cut to
+    their host, the configured Apple ID replaced with "<apple-id>" and any
+    other e-mail address with "<email>", and at most *limit* characters.
     """
     try:
         text = " ".join(strip_controls(str(text)).split())
@@ -358,6 +385,7 @@ def sanitize_summary(text, apple_id=None, limit=SUMMARY_LIMIT):
         if index != -1:
             cut = min(cut, index)
     text = text[:cut].rstrip(" :;,")
+    text = _URL.sub(lambda match: match.group(1) + match.group(2) + ("/\u2026" if match.group(3) else ""), text)
     if apple_id:
         text = re.sub(re.escape(str(apple_id)), "<apple-id>", text, flags=re.IGNORECASE)
     text = _EMAIL.sub("<email>", text)
@@ -392,14 +420,28 @@ def _is_under(path, prefix):
 
 
 def write_status_file(path, data):
-    """Atomically replace *path* with *data* as JSON: file 0600 in a 0700 directory."""
+    """Atomically replace *path* with *data* as JSON: file 0600 in a 0700 directory.
+
+    The directory is made private only when it is an icloud-linux directory
+    or was just created: a $ICLOUD_STATUS_PATH elsewhere (say $HOME) keeps
+    its mode. The file itself is always 0600.
+    """
     directory = os.path.dirname(path) or "."
-    os.makedirs(directory, mode=0o700, exist_ok=True)
+    created = False
+    try:
+        os.mkdir(directory, 0o700)
+        created = True
+    except FileExistsError:
+        pass
+    except FileNotFoundError:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        created = True
     info = os.lstat(directory)
     if not stat.S_ISDIR(info.st_mode):
         raise OSError(errno.ENOTDIR, "status directory is not a directory", directory)
+    ours = created or os.path.basename(directory) == STATUS_DIR_NAME
     if info.st_uid == os.getuid():
-        if stat.S_IMODE(info.st_mode) & 0o077:
+        if ours and stat.S_IMODE(info.st_mode) != 0o700:
             os.chmod(directory, 0o700)
     elif os.path.basename(directory) == STATUS_DIR_NAME:
         raise OSError(errno.EPERM, "status directory belongs to another user", directory)
@@ -449,7 +491,10 @@ class StatusPublisher:
 
     It never takes a per-path lock. It reads the engine's downloads_lock and
     transfers_lock for a moment each, and the sync database only through
-    occasional pending-upload counts.
+    occasional pending-upload counts. Those counts and the free-space check
+    can block (on the database lock, or a hung disk), so they run outside
+    _tick_lock, and stop() never waits on them: it gives a tick in progress
+    STOP_LOCK_SECONDS, then writes phase=stopped from the last snapshot.
     """
 
     def __init__(
@@ -518,6 +563,7 @@ class StatusPublisher:
         self._pending_at = None
         self._pending_counted_mono = None
         self._pending_dirty = True
+        self._fs_local_change_at = None
 
     # -- lifecycle --
 
@@ -554,14 +600,33 @@ class StatusPublisher:
                 self.phase_detail = None
         self._stop.set()
         self._wake.set()
+        logging.getLogger("icloud").removeHandler(self.handler)
+        if _sink is self.handler:
+            _sink = None
         thread = self.thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1)
         if final:
-            self.tick(force=True)
-        logging.getLogger("icloud").removeHandler(self.handler)
-        if _sink is self.handler:
-            _sink = None
+            self._final_tick()
+
+    def _final_tick(self):
+        """Write phase=stopped without waiting long for a tick in progress (see stop())."""
+        if self._tick_lock.acquire(timeout=STOP_LOCK_SECONDS):
+            try:
+                # No pending-upload count or free-space check: they may block.
+                now, mono = self.clock(), self.monotonic()
+                self._drain_safely(now)
+                self._collect_and_write(now, mono, force=True)
+            finally:
+                self._tick_lock.release()
+            return
+        # A tick is stuck (on an engine lock, say): write what it last wrote.
+        try:
+            content = dict(self._last_content or {})
+            content.update(phase="stopped", phase_detail=None, publisher_errors=self.publisher_errors)
+            self._write(content, self.clock(), self.monotonic())
+        except Exception as exc:
+            self._count_error("writing %s" % self.path, exc)
 
     def _run(self):
         while not self._stop.is_set():
@@ -575,30 +640,57 @@ class StatusPublisher:
 
     def tick(self, force=False):
         """Fold queued events, collect the engine's state and write if needed. Never raises."""
+        now = self.clock()
+        mono = self.monotonic()
         with self._tick_lock:
-            now = self.clock()
-            mono = self.monotonic()
-            try:
-                self._drain(now)
-            except Exception as exc:
-                self._count_error("folding events", exc)
-            try:
-                content = self._collect(now, mono)
-            except Exception as exc:
-                self._count_error("collecting status", exc)
-                content = dict(self._last_content or {"phase": self.phase})
-                content["publisher_errors"] = self.publisher_errors
-            try:
-                text = json.dumps(content, sort_keys=True, allow_nan=False, default=str)
-                auth = json.dumps(content.get("auth"), sort_keys=True, default=str)
-                due = self._last_write_mono is None or mono - self._last_write_mono >= HEARTBEAT_SECONDS
-                if force or due or text != self._last_text or auth != self._last_auth:
-                    self._write(content, now, mono)
-                    self._last_text = text
-                    self._last_auth = auth
-                    self._last_content = content
-            except Exception as exc:
-                self._count_error("writing %s" % self.path, exc)
+            self._drain_safely(now)
+        # Outside the lock: these may block (see the class docstring).
+        self._sample(mono)
+        with self._tick_lock:
+            if self._stopped and threading.current_thread() is self.thread:
+                return  # stop() writes the last one
+            self._collect_and_write(now, mono, force)
+
+    def _drain_safely(self, now):
+        try:
+            self._drain(now)
+        except Exception as exc:
+            self._count_error("folding events", exc)
+
+    def _collect_and_write(self, now, mono, force):
+        try:
+            content = self._collect(now, mono)
+        except Exception as exc:
+            self._count_error("collecting status", exc)
+            content = dict(self._last_content or {"phase": self.phase})
+            content["publisher_errors"] = self.publisher_errors
+        try:
+            text = json.dumps(content, sort_keys=True, allow_nan=False, default=str)
+            auth = json.dumps(content.get("auth"), sort_keys=True, default=str)
+            due = self._last_write_mono is None or mono - self._last_write_mono >= HEARTBEAT_SECONDS
+            if force or due or text != self._last_text or auth != self._last_auth:
+                self._write(content, now, mono)
+                self._last_text = text
+                self._last_auth = auth
+                self._last_content = content
+        except Exception as exc:
+            self._count_error("writing %s" % self.path, exc)
+
+    def _sample(self, mono):
+        """Check free space and count pending uploads when due; skipped once stopping."""
+        if self._stop.is_set():
+            return
+        try:
+            self._check_disk(mono)
+        except Exception as exc:
+            self._count_error("checking free space", exc)
+        if self._stop.is_set():
+            return
+        self._note_fs_change()
+        try:
+            self._count_pending(getattr(self.fs, "sync_engine", None), mono)
+        except Exception as exc:
+            self._count_error("counting pending uploads", exc)
 
     def _count_error(self, what, exc):
         self.publisher_errors += 1
@@ -875,14 +967,6 @@ class StatusPublisher:
         if self._server_since is not None:
             server = {"state": "degraded", "since": self._server_since, "summary": self._server_summary}
 
-        cache_dir = getattr(self.fs, "cache_dir", None)
-        if cache_dir and (self._disk_checked_mono is None or mono - self._disk_checked_mono >= DISK_CHECK_SECONDS):
-            self._disk_checked_mono = mono
-            try:
-                info = self.statvfs(cache_dir)
-                self._disk_free = int(info.f_bavail * info.f_frsize)
-            except (OSError, AttributeError, TypeError, ValueError):
-                self._disk_free = None
         full = (self._disk_free is not None and self._disk_free < DISK_FULL_BYTES) or (
             self._disk_error_at is not None and now - self._disk_error_at < DISK_ERROR_SECONDS
         )
@@ -903,6 +987,16 @@ class StatusPublisher:
             environment = {"since": self._environment_since, "summary": sanitize_summary(summary, self.apple_id)}
         return {"network": network, "server": server, "disk_full": disk_full, "environment": environment}
 
+    def _check_disk(self, mono):
+        cache_dir = getattr(self.fs, "cache_dir", None)
+        if cache_dir and (self._disk_checked_mono is None or mono - self._disk_checked_mono >= DISK_CHECK_SECONDS):
+            self._disk_checked_mono = mono
+            try:
+                info = self.statvfs(cache_dir)
+                self._disk_free = int(info.f_bavail * info.f_frsize)
+            except (OSError, AttributeError, TypeError, ValueError):
+                self._disk_free = None
+
     def _collect_crawl(self, engine, status, now):
         fs = self.fs
         last = getattr(engine, "crawl_last", None) if engine is not None else None
@@ -915,6 +1009,10 @@ class StatusPublisher:
             getattr(fs, "manual_sync_running", False) or (requested is not None and requested.is_set())
         )
         running = bool(status.get("running"))
+        if last is not None:
+            last = dict(last)
+            if last.get("error") is not None:
+                last["error"] = sanitize_summary(last["error"], self.apple_id) or "unknown error"
         next_due = None
         if (
             not running
@@ -980,7 +1078,8 @@ class StatusPublisher:
         downloading = any(entry.get("kind") == "download" for entry in transfers)
         if not queued and not downloading:
             self.background_done = 0
-        pending = self._count_pending(engine, mono)
+        self._note_fs_change()
+        pending = self._pending
         if pending:
             self._pending_at = self._pending_at or now
         else:
@@ -999,12 +1098,27 @@ class StatusPublisher:
             "last_upload_scan_at": getattr(engine, "last_upload_scan_at", None) if engine is not None else None,
         }
 
+    def _note_fs_change(self):
+        """Pick up fs.local_change_at, where the driver records local writes, truncates and mtime changes.
+
+        Those are too frequent to queue one event per call.
+        """
+        fs_change = getattr(self.fs, "local_change_at", None)
+        if isinstance(fs_change, bool) or not isinstance(fs_change, (int, float)):
+            return
+        if fs_change != self._fs_local_change_at:
+            self._fs_local_change_at = fs_change
+            self._pending_dirty = True
+            if self.local_change_at is None or fs_change > self.local_change_at:
+                self.local_change_at = fs_change
+
     def _count_pending(self, engine, mono):
-        """Return how many local changes wait to upload, or None when unknown.
+        """Update and return how many local changes wait to upload, or None when unknown.
 
         Recounted at most every PENDING_RECOUNT_MIN_SECONDS after a local change
         or an upload, and every PENDING_RECOUNT_SECONDS otherwise. The cheap
         indexed count runs first; only a non-zero count lists the entries.
+        Runs outside _tick_lock: it waits for the sync database's lock.
         """
         if engine is None:
             return self._pending
@@ -1411,8 +1525,52 @@ def pid_alive(pid):
     return True
 
 
-def reauth_running(path=None):
-    """Return True while './icloudctl reauth' runs (its reauth.pid names a live process)."""
+_CLOCK_TICKS = None
+
+
+def process_start_time(pid, proc="/proc"):
+    """Return when process *pid* started (Unix time), or None if unknown (no /proc)."""
+    global _CLOCK_TICKS
+    try:
+        with open(os.path.join(proc, str(pid), "stat"), "rb") as handle:
+            text = handle.read().decode("ascii", "replace")
+        # The command name (field 2) may contain spaces and parentheses.
+        fields = text[text.rindex(")") + 2:].split()
+        ticks = int(fields[19])  # field 22, starttime, in clock ticks after boot
+        boot = None
+        with open(os.path.join(proc, "stat"), "rb") as handle:
+            for line in handle.read().decode("ascii", "replace").splitlines():
+                if line.startswith("btime "):
+                    boot = int(line.split()[1])
+        if boot is None:
+            return None
+        if _CLOCK_TICKS is None:
+            _CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+        return boot + ticks / float(_CLOCK_TICKS)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def is_icloudctl_process(pid, proc="/proc"):
+    """Return False if /proc shows that *pid* isn't an icloudctl process; True if it is or /proc can't tell."""
+    try:
+        with open(os.path.join(proc, str(pid), "cmdline"), "rb") as handle:
+            argv = handle.read().split(b"\0")
+    except FileNotFoundError:
+        return not os.path.isdir(os.path.join(proc, "self"))  # no /proc at all: can't tell
+    except OSError:
+        return True
+    # "bash /path/to/icloudctl reauth" through the script's #! line.
+    return any(os.path.basename(arg) == b"icloudctl" for arg in argv[:3])
+
+
+def reauth_running(path=None, proc="/proc"):
+    """Return True while './icloudctl reauth' runs.
+
+    Its reauth.pid must name a live icloudctl process that started before the
+    file was written: a pid file left behind by a killed reauth, whose pid a
+    later process reuses, doesn't count.
+    """
     path = path or reauth_pid_path()
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -1427,7 +1585,14 @@ def reauth_running(path=None):
         return False
     finally:
         os.close(fd)
-    return text.isdigit() and pid_alive(int(text))
+    if not text.isdigit() or not pid_alive(int(text)):
+        return False
+    pid = int(text)
+    if not is_icloudctl_process(pid, proc):
+        return False
+    started = process_start_time(pid, proc)
+    # A second of slack: btime and starttime are rounded.
+    return started is None or info.st_mtime >= started - 1
 
 
 # -- State -------------------------------------------------------------------------
@@ -1694,9 +1859,21 @@ def _derive_state(snapshot, unit, now_mono, history, now, reauth, is_alive):
                 _starting_detail(snapshot) if trusted else None, trusted=trusted,
             )
     if liveness in ("missing", "foreign", "newer"):
-        detail = "Detailed status is off (status_file: false) or not supported by this version."
         if liveness == "newer":
             detail = "Update the status icon to see more."
+        elif unit is None:
+            # Nothing says it runs: systemd couldn't be asked (over ssh with no
+            # user bus, say), and the file is missing or its writer is gone.
+            detail = "Couldn't ask systemd and no status file was found."
+            if liveness == "foreign":
+                detail = "Couldn't ask systemd and the status file is from a process that has ended."
+            return _state("status_unavailable", 8, IDLE_ICON, "iCloud Drive status unavailable", detail)
+        elif liveness == "missing":
+            detail = "No status file was found."
+            if active in ("active", "reloading"):
+                detail = "Detailed status is off (status_file: false) or not supported by this version."
+        else:
+            detail = "The status file is from an earlier run or another program."
         return _state("status_unavailable", 8, IDLE_ICON, "iCloud Drive is running", detail)
     if liveness == "stale":
         return _state(

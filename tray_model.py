@@ -685,7 +685,7 @@ NOTIFICATIONS = {
     ),
     ("service", "keeps_stopping"): (
         "iCloud Drive keeps stopping",
-        "It exited with an error {times} in 10 minutes. The iCloud Drive folder isn't available.",
+        "It exited with an error {times} in 10 minutes.{folder}",
         ("view_log", "restart"),
     ),
     ("service", "failed"): (
@@ -704,6 +704,12 @@ NOTIFICATIONS[("sign_in", "unknown")] = NOTIFICATIONS[("sign_in", "reauth_requir
 # The state can't tell whether the problem is still there (the driver is
 # stopped or restarting, say): the episode stays as it is.
 _UNKNOWN = "unknown-now"
+# States whose menu has none of a sign-in notification's buttons (Reconnect,
+# Sign In Again...): the notification is withdrawn, but the episode stays, so
+# it goes out again only if the problem is still there once the driver runs.
+_SIGN_IN_BUTTONS_UNAVAILABLE = ("stopped", "failed", "not_set_up", "starting", "restarting")
+# Unit states in which the iCloud Drive folder may be mounted.
+_UNIT_RUNNING = ("active", "reloading")
 
 
 def _sign_in_kind(state, snapshot):
@@ -746,6 +752,8 @@ class _Episode:
         self.since_mono = since_mono
         # Sent, or dropped because it came up right after one of your actions.
         self.done = False
+        # Its notification was withdrawn while its buttons couldn't run.
+        self.withdrawn = False
 
 
 class NotificationPolicy:
@@ -765,9 +773,12 @@ class NotificationPolicy:
     action_quiet seconds of your last action. An expired session must last
     session_expired_after seconds, a driver that doesn't respond
     not_responding_after, and a start without network started_offline_after
-    with the network back. Stops you asked for never notify. When the
-    problem is gone the notification is withdrawn; there is no "fixed"
-    message.
+    with the network back, and "keeps stopping" goes out only while the
+    driver is down. Stops you asked for never notify. When the problem is
+    gone the notification is withdrawn; there is no "fixed" message. A
+    sign-in notification is also withdrawn while the service is stopped,
+    failed, starting or restarting (its buttons can't run then), and goes
+    out again only if the problem is still there once the driver runs.
     """
 
     def __init__(self, start_mono, timings=None):
@@ -807,9 +818,13 @@ class NotificationPolicy:
         commands = []
         for category in NOTIFY_CATEGORIES:
             kind = kinds[category]
-            if kind == _UNKNOWN:
-                continue
             episode = self.episodes[category]
+            if kind == _UNKNOWN:
+                if category == "sign_in" and state["id"] in _SIGN_IN_BUTTONS_UNAVAILABLE:
+                    if self.shown[category] is not None and self.shown[category] is episode:
+                        episode.withdrawn = True
+                    self._withdraw(category, commands)
+                continue
             if kind is None:
                 self.episodes[category] = None
                 self._withdraw(category, commands)
@@ -818,7 +833,13 @@ class NotificationPolicy:
                 episode = self.episodes[category] = _Episode(kind, now_mono)
                 if (category, kind) not in NOTIFICATIONS:
                     episode.done = True
-            if not episode.done and self._due(category, episode, state, snapshot, now_mono, now, network_available):
+            elif episode.withdrawn:
+                # Still there now that the driver runs again: it may go out again.
+                episode.withdrawn = False
+                episode.done = False
+            if not episode.done and self._due(
+                category, episode, state, snapshot, unit, now_mono, now, network_available
+            ):
                 command = self._decide(category, episode, state, unit, now_mono)
                 if command is not None:
                     commands.append(command)
@@ -833,10 +854,14 @@ class NotificationPolicy:
             self.shown[category] = None
             commands.append({"op": "close", "category": category})
 
-    def _due(self, category, episode, state, snapshot, now_mono, now, network_available):
+    def _due(self, category, episode, state, snapshot, unit, now_mono, now, network_available):
         """True once the problem has lasted long enough to be worth a notification."""
         lasted = now_mono - episode.since_mono
         kind, timings = episode.kind, self.timings
+        if kind == "keeps_stopping":
+            # The state lasts 10 minutes after the last restart; say it only
+            # while the driver is down (or crashing) again.
+            return unit is not None and unit["ActiveState"] not in _UNIT_RUNNING
         if kind in ("session_expired", "offline_at_startup"):
             since = snapshot["auth"]["since"] if snapshot is not None else None
             if since is not None and since <= now:
@@ -871,9 +896,11 @@ class NotificationPolicy:
         title, body, buttons = NOTIFICATIONS[(category, kind)]
         exit_status = unit["ExecMainStatus"] if unit is not None else None
         count = int(state["count"]) if state["count"] else 0
+        down = unit is None or unit["ActiveState"] not in _UNIT_RUNNING
         body = body.format(
             times=icloud_status._plural(count, "time") if count > 1 else "several times",
             exit_code=" (exit code %d)" % exit_status if exit_status else "",
+            folder=" The iCloud Drive folder isn't available." if down else "",
         )
         return {
             "op": "notify",

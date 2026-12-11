@@ -8,8 +8,11 @@ import os
 import random
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from contextlib import redirect_stdout
@@ -50,6 +53,34 @@ class FakeState:
         return self.dirty
 
 
+class BlockingState(FakeState):
+    """count_dirty() blocks, once *block* is set, until the test sets *release*."""
+
+    def __init__(self, release):
+        super().__init__()
+        self.block = False
+        self.entered = threading.Event()
+        self.release = release
+
+    def count_dirty(self):
+        if self.block:
+            self.entered.set()
+            self.release.wait(30)
+        return super().count_dirty()
+
+
+def wait_for(predicate, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if predicate():
+                return True
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.02)
+    return False
+
+
 class FakeEngine:
     """The engine attributes the publisher reads."""
 
@@ -70,6 +101,24 @@ class FakeEngine:
 
     def _count_pending_uploads(self):
         return self.pending_uploads
+
+
+class BlockingEngine(FakeEngine):
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.state = BlockingState(self.release)
+
+
+def fake_icloudctl(test, directory):
+    """Start a process whose command line looks like 'bash .../icloudctl reauth'; return its pid."""
+    script = os.path.join(directory, "icloudctl")
+    with open(script, "w", encoding="utf-8") as handle:
+        handle.write("import time\ntime.sleep(60)\n")
+    proc = subprocess.Popen([sys.executable, script, "reauth"], stdin=subprocess.DEVNULL)
+    test.addCleanup(proc.wait)
+    test.addCleanup(proc.kill)
+    return proc.pid
 
 
 def fake_fs(engine=None):
@@ -169,6 +218,22 @@ class WriterTests(TempDirCase):
         os.chmod(self.dir, 0o755)
         icloud_status.write_status_file(self.path, {})
         self.assertEqual(stat.S_IMODE(os.stat(self.dir).st_mode), 0o700)
+
+    def test_an_override_elsewhere_keeps_its_directory_mode(self):
+        # ICLOUD_STATUS_PATH=$HOME/status.json must not tighten $HOME.
+        os.chmod(self.root, 0o755)
+        path = os.path.join(self.root, "status.json")
+        icloud_status.write_status_file(path, {})
+        self.assertEqual(stat.S_IMODE(os.stat(self.root).st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        # A directory it creates is made private (0700, not 0500), whatever its name.
+        created = os.path.join(self.root, "new")
+        old = os.umask(0o277)
+        try:
+            icloud_status.write_status_file(os.path.join(created, "status.json"), {})
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.stat(created).st_mode), 0o700)
 
     def test_symlinked_directory_is_refused(self):
         real = os.path.join(self.root, "real")
@@ -451,6 +516,27 @@ class DeriveStateTableTests(unittest.TestCase):
         self.assertIn("Update the status icon", newer["detail"])
         self.assertEqual(state_of(snapshot(heartbeat_mono=MONO + 50))["id"], "status_unavailable")
 
+    def test_status_file_false_is_mentioned_only_for_an_active_unit_without_a_file(self):
+        missing = state_of(None)
+        self.assertEqual(missing["headline"], "iCloud Drive is running")
+        self.assertIn("status_file: false", missing["detail"])
+        foreign = state_of(snapshot(pid=999))
+        self.assertEqual(foreign["headline"], "iCloud Drive is running")
+        self.assertNotIn("status_file", foreign["detail"])
+        reloading = state_of(None, unit(ActiveState="reloading"))
+        self.assertIn("status_file: false", reloading["detail"])
+
+    def test_without_systemd_or_a_status_file_nothing_claims_it_runs(self):
+        for is_alive in (None, icloud_status.pid_alive):
+            with self.subTest(is_alive=is_alive):
+                result = state_of(None, None, is_alive=is_alive)
+                self.assertEqual(result["id"], "status_unavailable")
+                self.assertEqual(result["headline"], "iCloud Drive status unavailable")
+                self.assertEqual(result["detail"], "Couldn't ask systemd and no status file was found.")
+        ended = state_of(snapshot(), None, is_alive=lambda pid: False)
+        self.assertEqual(ended["headline"], "iCloud Drive status unavailable")
+        self.assertNotIn("status_file", ended["detail"])
+
     # Row 9
     def test_stale_heartbeat_from_the_main_pid_is_not_responding(self):
         self.assertEqual(state_of(snapshot(heartbeat_mono=MONO - 30))["id"], "up_to_date")
@@ -610,6 +696,15 @@ class SanitizeTests(unittest.TestCase):
         )
         self.assertEqual(text, "Login failed for <apple-id>; contact <email>")
 
+    def test_urls_keep_only_their_host(self):
+        text = icloud_status.sanitize_summary(
+            "500 Server Error for url: https://p31-drivews.icloud.com:443/retrieveItemDetailsInFolders"
+            "?clientBuildNumber=1&dsid=12345678901&clientId=abc-def (retrying)"
+        )
+        self.assertEqual(text, "500 Server Error for url: https://p31-drivews.icloud.com/\u2026 (retrying)")
+        self.assertEqual(icloud_status.sanitize_summary("see https://user:secret@example.com"),
+                         "see https://example.com")
+
     def test_caps_length_and_strips_controls(self):
         text = icloud_status.sanitize_summary("a\u202e\x1b[31m" + "b" * 500)
         self.assertEqual(len(text), icloud_status.SUMMARY_LIMIT)
@@ -764,11 +859,62 @@ class PublisherWriteTests(PublisherCase):
         self.assertEqual(data["phase"], "stopped")
 
     def test_queue_overflow_is_counted(self):
-        handler = icloud_status.StatusHandler(limit=3)
+        handler = icloud_status.StatusHandler(limit=3, reserved=0)
         for index in range(5):
             handler.push(index)
         self.assertEqual(handler.dropped, 2)
         self.assertEqual(list(handler.drain()), [0, 1, 2])
+
+    def test_a_flood_of_events_cannot_crowd_out_completions(self):
+        handler = icloud_status.StatusHandler()
+        with mock.patch.object(icloud_status, "_sink", handler):
+            for index in range(200000):
+                icloud_status.note("file-op:create", {"path": "/many/%d" % index})
+            icloud_status.note("file-sync-complete", {"path": "/Documents/report.pdf"})
+            icloud_status.note_error("upload", "/b.txt", "server", RuntimeError("boom"))
+        limit, reserved = icloud_status.QUEUE_LIMIT, icloud_status.QUEUE_RESERVED
+        self.assertEqual(handler.dropped, 200000 - (limit - reserved) + 1)
+        items = list(handler.drain())
+        self.assertEqual(len(items), limit - reserved + 1)
+        self.assertEqual(items[-1][2:4], ("file-sync-complete", {"path": "/Documents/report.pdf"}))
+
+    def test_stop_never_waits_on_a_blocked_pending_count(self):
+        engine = BlockingEngine()
+        publisher = StatusPublisher(fake_fs(engine), self.path, interval=0.02)
+        publisher.start()
+        self.addCleanup(engine.release.set)
+        engine.state.block = True
+        publisher._pending_counted_mono = None  # due at the next tick
+        self.assertTrue(engine.state.entered.wait(5), "the publisher thread never counted")
+        started = time.monotonic()
+        publisher.stop(final=True)
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(self.read()["phase"], "stopped")
+        self.assertIsNone(icloud_status._sink)
+        engine.release.set()
+        publisher.thread.join(5)
+        self.assertEqual(self.read()["phase"], "stopped", "the released thread writes nothing more")
+
+    def test_stop_with_a_stuck_tick_writes_from_the_last_snapshot(self):
+        engine = FakeEngine()
+        publisher = StatusPublisher(fake_fs(engine), self.path, interval=0.02)
+        publisher.start()
+        publisher.set_phase("running")
+        self.assertTrue(wait_for(lambda: self.read()["phase"] == "running"))
+        engine.downloads_lock.acquire()  # the next tick waits in _collect, holding _tick_lock
+
+        def unblock():
+            engine.downloads_lock.release()
+            publisher.thread.join(5)
+
+        self.addCleanup(unblock)
+        time.sleep(0.2)
+        started = time.monotonic()
+        publisher.stop(final=True)
+        self.assertLess(time.monotonic() - started, 3.5)
+        data = self.read()
+        self.assertEqual(data["phase"], "stopped")
+        self.assertEqual(data["auth"]["state"], "ok")
 
 
 class PublisherFoldingTests(PublisherCase):
@@ -828,12 +974,41 @@ class PublisherFoldingTests(PublisherCase):
         data = self.tick(5)
         self.assertEqual(len([row for row in data["activity"] if row["op"] == "remote_changes"]), 1)
 
+    def test_crawl_errors_are_redacted_like_problem_summaries(self):
+        self.engine.crawl_last = {
+            "generation": 3, "completed_at": self.clock.now, "complete": False, "applied": {},
+            "error": "Listing failed for Someone@Example.com: GET https://p31-drivews.icloud.com/"
+                     "retrieveItemDetailsInFolders?dsid=12345678901 (contact other.person@example.org) "
+                     '{"requestId": "secret"}',
+        }
+        data = self.tick()
+        self.assertEqual(
+            data["crawl"]["last"]["error"],
+            "Listing failed for <apple-id>: GET https://p31-drivews.icloud.com/\u2026 (contact <email>)",
+        )
+        with open(self.path, encoding="ascii") as handle:
+            text = handle.read().lower()
+        for secret in ("someone@example.com", "12345678901", "other.person", "secret"):
+            self.assertNotIn(secret, text)
+        self.assertIn("dsid", self.engine.crawl_last["error"], "the engine's own record is left alone")
+
     def test_local_writes_only_update_local_change_at(self):
         self.event("file-op:write", path="/a.txt", size=10)
         self.event("file-op:chmod", path="/a.txt", mode="0o644", ignored=True)
         data = self.tick()
         self.assertEqual(data["queue"]["local_change_at"], self.clock.now - 1)
         self.assertEqual(data["activity"], [])
+
+    def test_local_change_at_is_read_from_the_fs(self):
+        # The driver records writes, truncates and mtime changes there instead of queueing them.
+        self.tick()
+        counted = self.engine.state.count_calls
+        self.fs.local_change_at = NOW + 0.5
+        data = self.tick(icloud_status.PENDING_RECOUNT_MIN_SECONDS)
+        self.assertEqual(data["queue"]["local_change_at"], NOW + 0.5)
+        self.assertEqual(self.engine.state.count_calls, counted + 1, "a local change makes the count due")
+        self.tick(icloud_status.PENDING_RECOUNT_MIN_SECONDS)
+        self.assertEqual(self.engine.state.count_calls, counted + 1, "nothing changed since")
 
 
 class ProblemLifecycleTests(PublisherCase):
@@ -1081,15 +1256,35 @@ class SummaryTests(TempDirCase):
     def test_reauth_running(self):
         pid_file = os.path.join(self.dir, "reauth.pid")
         self.assertFalse(icloud_status.reauth_running(pid_file))
-        write_raw(pid_file, "%d\n" % os.getpid())
+        pid = fake_icloudctl(self, self.root)
+        write_raw(pid_file, "%d\n" % pid)
         self.assertTrue(icloud_status.reauth_running(pid_file))
         write_raw(pid_file, "not-a-pid")
         self.assertFalse(icloud_status.reauth_running(pid_file))
         os.unlink(pid_file)
         target = os.path.join(self.root, "elsewhere")
-        write_raw(target, str(os.getpid()))
+        write_raw(target, str(pid))
         os.symlink(target, pid_file)
         self.assertFalse(icloud_status.reauth_running(pid_file))
+
+    def test_a_reused_pid_is_not_a_reauth(self):
+        pid_file = os.path.join(self.dir, "reauth.pid")
+        # Alive, but not icloudctl (this test runner).
+        write_raw(pid_file, "%d\n" % os.getpid())
+        self.assertFalse(icloud_status.reauth_running(pid_file))
+        # An icloudctl that started after the file was written: a leftover file.
+        pid = fake_icloudctl(self, self.root)
+        write_raw(pid_file, "%d\n" % pid)
+        started = icloud_status.process_start_time(pid)
+        self.assertIsNotNone(started)
+        os.utime(pid_file, (started - 60, started - 60))
+        self.assertFalse(icloud_status.reauth_running(pid_file))
+
+    def test_without_proc_a_live_pid_counts(self):
+        pid_file = os.path.join(self.dir, "reauth.pid")
+        write_raw(pid_file, "%d\n" % os.getpid())
+        no_proc = os.path.join(self.root, "no-proc")
+        self.assertTrue(icloud_status.reauth_running(pid_file, proc=no_proc))
 
     def test_wording_helpers(self):
         self.assertEqual(icloud_status.format_ago(NOW - 30, NOW), "just now")

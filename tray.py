@@ -234,6 +234,10 @@ class Actions:
         self.open_uri(mountpoint)
 
     def check_now(self):
+        # Decided on a view up to a refresh old. A driver that restarted in
+        # that time and hasn't blocked its control signals yet would be ended
+        # by SIGUSR1 and restarted by systemd (Restart=on-failure); the
+        # window is tiny and the snapshot's refresh-signal capability narrows it.
         self.systemd.kill_main(signal.SIGUSR1)
 
     def restart(self):
@@ -699,6 +703,8 @@ class Notifier:
     "body-markup" the body is escaped. A button runs *on_action(action,
     activation_token)*; the token is the one the server sent just before
     (ActivationToken), so a terminal the action opens can take the focus.
+    Signals count only from the server's current unique name (followed with
+    the name watch) and for its own notification ids.
     """
 
     def __init__(self, ns, bus, on_action, errors=None, app_name=tray_model.TITLE):
@@ -718,6 +724,8 @@ class Notifier:
         self.tokens = {}
         self.subscriptions = []
         self.watch = None
+        # The notification server's unique name while it runs.
+        self.owner = None
 
     def start(self):
         Gio = self.ns.Gio
@@ -844,6 +852,8 @@ class Notifier:
     def _signal_handler(self, member, handler):
         def callback(connection, sender, path, interface, signal_name, parameters, *_):
             try:
+                if self.owner is None or sender != self.owner:
+                    return  # not from the notification server
                 handler(*parameters.unpack())
             except Exception:
                 self.errors.error("notify-signal", "Error handling the notification signal %s" % member)
@@ -872,6 +882,8 @@ class Notifier:
             slot["id"], slot["actions"] = 0, ()
 
     def _on_appeared(self, connection, name, owner):
+        self.owner = owner
+
         def done(bus, result, *_):
             try:
                 self.capabilities = set(bus.call_finish(result).unpack()[0])
@@ -886,6 +898,7 @@ class Notifier:
 
     def _on_vanished(self, connection, name):
         # A new server (after a shell restart, say) knows none of the old ids.
+        self.owner = None
         self.capabilities = None
         self.tokens.clear()
         for slot in self.slots.values():

@@ -304,6 +304,26 @@ def row_to_dict(row):
     return dict(row) if row is not None else None
 
 
+_TRUE_WORDS = ("true", "yes", "on")
+_FALSE_WORDS = ("false", "no", "off")
+
+
+def config_flag(config, key, default, logger=None):
+    """Return config[key] as a boolean: true/false, or yes/no/on/off as text.
+
+    A quoted "false" counts as false. Anything else logs a warning and gives
+    *default*.
+    """
+    value = config.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in _TRUE_WORDS + _FALSE_WORDS:
+        return value.strip().lower() in _TRUE_WORDS
+    if logger is not None:
+        logger.warning("Config: %s should be true or false, not %r; using %s", key, value, str(default).lower())
+    return default
+
+
 def short_error(exc, limit=200):
     """Return a one-line description of *exc*, at most *limit* characters."""
     text = " ".join(str(exc).split()) or type(exc).__name__
@@ -2540,6 +2560,10 @@ class ICloudFS(Fuse):
     mounted_at = None
     network_wait_attempt = None
     manual_sync_running = False
+    # When a write, truncate or utime last changed a file (time.time()). Set
+    # on every call, which is too often for one status event each; the status
+    # publisher reads it.
+    local_change_at = None
 
     def __init__(self, *args, **kw):
         super(ICloudFS, self).__init__(*args, **kw)
@@ -2563,7 +2587,12 @@ class ICloudFS(Fuse):
         if path is not None:
             payload["path"] = path
         payload.update(fields)
-        icloud_status.note("file-op:" + op, payload, level)
+        if op in icloud_status.UNQUEUED_FILE_OPS:
+            # Refused ones carry a reason; local-only ones log at DEBUG.
+            if level >= logging.INFO and "reason" not in fields:
+                self.local_change_at = time.time()
+        else:
+            icloud_status.note("file-op:" + op, payload, level)
         details = " ".join(f"{key}={value!r}" for key, value in payload.items() if value is not None)
         if details:
             self.logger.log(level, "file-op %s %s", op, details)
@@ -3521,7 +3550,8 @@ def ensure_foreground(fs, logger):
     fork() keeps only the calling thread, so the sync threads started during
     startup and the icloud-control thread would be gone, and the blocked
     control signals would never be taken: the drive could not sync, stop or
-    "Sync Now". The generated service and icloudctl always pass -f.
+    "Sync Now". The status publisher (status.json) is such a thread too; it
+    starts after this. The generated service and icloudctl always pass -f.
     """
     if fs.fuse_args.modifiers.get("foreground") or "debug" in fs.fuse_args.optlist:
         return False
@@ -3729,7 +3759,7 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     revalidate_on_open = bool(config.get("revalidate_on_open", False))
     revalidate_ttl_seconds = int(config.get("revalidate_ttl_seconds", 30))
     # status.json for 'icloudctl status' and the menu bar icon (icloud_status.py).
-    status_file = bool(config.get("status_file", True))
+    status_file = config_flag(config, "status_file", True, logger)
 
     # When running under systemd (no TTY) we never want a failed auth to crash
     # the process — that would trigger Restart=on-failure and hammer Apple's

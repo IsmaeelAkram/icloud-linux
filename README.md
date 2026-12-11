@@ -226,12 +226,12 @@ Notifications: the icon also tells you, once, when something needs you and iClou
 | Apple didn't accept the Apple ID or password | Apple ID or password not accepted | Sign In Again… |
 | The Apple Account is locked | Your Apple Account is locked | Sign In Again… |
 | It started offline, and the network has been back for a while | iCloud Drive started offline | Reconnect |
-| The service keeps crashing | iCloud Drive keeps stopping | View Log…, Restart |
+| The service keeps crashing (and is down again) | iCloud Drive keeps stopping | View Log…, Restart |
 | The service stopped with an error | iCloud Drive stopped with an error | View Log…, Start |
 | The service hasn't answered for 2 minutes | iCloud Drive isn't responding | Restart |
 | Its program files were moved or changed while it ran | iCloud Drive needs a restart | Restart |
 
-- Each problem notifies once, and once more after you log in again if it is still there. When the problem goes away, the notification is withdrawn; there is no "fixed" message, the icon shows it.
+- Each problem notifies once, and once more after you log in again if it is still there. When the problem goes away, the notification is withdrawn; there is no "fixed" message, the icon shows it. A sign-in notification is also withdrawn while the service is stopped, starting or restarting, when its buttons can't work, and comes back only if the problem is still there once it runs again.
 - There is nothing in the first 2 minutes after login (20 s for sign-in problems), nothing new within 3 minutes after you restart, start or sign in from the menu or a notification, and at most one new notification every 30 seconds.
 - Stops and restarts you asked for, network blips, slow or partial checks, and single files that fail never notify; the menu shows those.
 - They use normal urgency, so with Do Not Disturb on they wait quietly in the notification list.
@@ -301,7 +301,7 @@ iCloud Drive: Syncing 3 items
 
 Where it is (the first that applies):
 
-1. `$ICLOUD_STATUS_PATH`, if set
+1. `$ICLOUD_STATUS_PATH`, if set (the driver doesn't change the mode of an existing directory there, unless it is named `icloud-linux`)
 2. `$XDG_RUNTIME_DIR/icloud-linux/status.json` (normally `/run/user/<uid>/...`, cleared at reboot)
 3. `~/.local/state/icloud-linux/status.json`
 

@@ -319,10 +319,54 @@ class EpisodeTests(PolicyTestCase):
 
     def test_states_that_cant_tell_keep_the_episode(self):
         self.at(0).feed("session-expired")
-        # Reconnect from a terminal: the driver restarts, then is still expired.
-        for second, name in ((10, "restarting"), (20, "starting"), (30, "stopped"), (40, "status-unavailable"),
-                             (50, "waiting-for-network"), (60, "session-expired"), (100, "session-expired")):
+        for second, name in ((10, "status-unavailable"), (20, "not-responding"), (30, "session-expired")):
             self.assertEqual(self.at(second).feed(name), [], name)
+
+    def test_sign_in_buttons_that_cant_run_are_withdrawn_until_it_runs_again(self):
+        self.at(0).feed("session-expired")
+        # Reconnect from a terminal: the driver restarts. Reconnect and Sign
+        # In Again aren't in the menu meanwhile, so the notification goes.
+        self.assertEqual(self.at(10).feed("restarting"), [("close", "sign_in")])
+        for second, name in ((20, "starting"), (30, "stopped"), (40, "failed"), (45, "not-set-up"),
+                             (50, "status-unavailable"), (55, "waiting-for-network")):
+            commands = self.at(second).feed(name)
+            self.assertEqual([command for command in commands if command[1] == "sign_in"], [], name)
+        # Running again and still expired: the same episode goes out once more
+        # (at least 30 s after the "stopped with an error" one).
+        self.assertEqual(self.at(60).feed("session-expired"), [])
+        self.assertEqual(self.at(70).feed("session-expired"), [("notify", "sign_in", "iCloud session expired")])
+        self.assertEqual(self.at(110).feed("session-expired"), [])
+
+    def test_a_withdrawn_sign_in_problem_that_is_gone_after_a_start_says_nothing(self):
+        self.at(0).feed("session-expired")
+        self.assertEqual(self.at(10).feed("stopped"), [("close", "sign_in")])
+        self.assertEqual(self.at(20).feed("starting"), [])
+        self.assertEqual(self.at(60).run_until("idle", 200), {})
+
+    def test_after_your_start_a_withdrawn_sign_in_problem_is_not_sent_again(self):
+        self.at(0).feed("session-expired")
+        self.assertEqual(self.at(10).feed("stopped"), [("close", "sign_in")])
+        self.policy.note_action(NOW_MONO + 20)  # you chose Start
+        self.assertEqual(self.at(30).run_until("session-expired", 400), {})
+
+    def test_keeps_stopping_only_while_the_driver_is_down(self):
+        _, _, unit = inputs("keeps-stopping", NOW, NOW_MONO)
+        running = dict(unit, ActiveState="active", SubState="running")
+        # It recovered: the state lasts 10 minutes, but nothing is said.
+        self.assertEqual(self.at(0).run_until("keeps-stopping", 120, step=10, unit=running), {})
+        # It crashes again within the 10 minutes: now it's due.
+        commands = self.policy.update(*self.keeps_stopping_inputs(130, unit), NOW_MONO + 130, NOW + 130)
+        self.assertEqual(summarize(commands), [("notify", "service", "iCloud Drive keeps stopping")])
+        self.assertIn("The iCloud Drive folder isn't available.", commands[0]["body"])
+
+    def test_keeps_stopping_names_the_folder_only_when_it_is_down(self):
+        state, _, unit = inputs("keeps-stopping", NOW, NOW_MONO)
+        command = self.policy._command("service", "keeps_stopping", state, dict(unit, ActiveState="active"))
+        self.assertEqual(command["body"], "It exited with an error 2 times in 10 minutes.")
+
+    def keeps_stopping_inputs(self, second, unit):
+        state, snapshot, _ = inputs("keeps-stopping", NOW + second, NOW_MONO + second)
+        return state, snapshot, unit
 
     def test_a_sign_in_problem_hidden_by_a_full_disk_stays(self):
         # A full disk comes before "started offline" in the icon.
@@ -358,19 +402,19 @@ class RateLimitTests(PolicyTestCase):
         self.policy = tray_model.NotificationPolicy(NOW_MONO - 1000)
 
     def feed_both(self, second):
-        """A failed service whose last status file says sign-in is needed."""
+        """A driver that needs a restart and whose status file says sign-in is needed."""
         now, now_mono = NOW + second, NOW_MONO + second
-        failed_state, _, failed_unit = inputs("failed", now, now_mono)
+        restart_state, restart_snapshot, restart_unit = inputs("needs-restart", now, now_mono)
         _, snapshot, unit = inputs("sign-in-required", now, now_mono)
         sign_in_state, _, _ = inputs("sign-in-required", now, now_mono)
         commands = self.policy.update(sign_in_state, snapshot, unit, now_mono, now)
-        commands += self.policy.update(failed_state, None, failed_unit, now_mono, now)
+        commands += self.policy.update(restart_state, restart_snapshot, restart_unit, now_mono, now)
         return summarize(commands)
 
     def test_at_most_one_new_notification_every_30_s(self):
         self.assertEqual(self.feed_both(0), [("notify", "sign_in", "iCloud Drive is read-only")])
         self.assertEqual(self.feed_both(28), [])
-        self.assertEqual(self.feed_both(30), [("notify", "service", "iCloud Drive stopped with an error")])
+        self.assertEqual(self.feed_both(30), [("notify", "service", "iCloud Drive needs a restart")])
 
 
 class ManualStopTests(PolicyTestCase):
@@ -597,7 +641,12 @@ class FakeGLib:
 
 
 class FakeBus:
-    """Records calls; reply() answers the oldest pending one."""
+    """Records calls; reply() answers the oldest pending one.
+
+    emit_<Signal>(*args, sender=SERVER) delivers a signal to the subscriber.
+    """
+
+    SERVER = ":1.9"
 
     def __init__(self):
         self.calls = []
@@ -621,8 +670,8 @@ class FakeBus:
 
     def signal_subscribe(self, sender, interface, member, path, arg0, flags, callback):
         self.subscriptions.append((sender, interface, member, path))
-        setattr(self, "emit_" + member, lambda *args: callback(self, ":1.9", path, interface, member,
-                                                               FakeVariant("", args)))
+        setattr(self, "emit_" + member, lambda *args, sender=self.SERVER: callback(
+            self, sender, path, interface, member, FakeVariant("", args)))
         return len(self.subscriptions)
 
 
@@ -643,6 +692,8 @@ class NotifierTests(unittest.TestCase):
         self.actions = []
         self.notifier = tray.Notifier(ns, self.bus, lambda action, token: self.actions.append((action, token)))
         self.notifier.start()
+        # As if the name watch had seen the server; appeared() would also ask GetCapabilities.
+        self.notifier.owner = FakeBus.SERVER
 
     def notify_args(self, index=-1):
         method, args = [call for call in self.bus.calls if call[0] == "Notify"][index]
@@ -715,8 +766,39 @@ class NotifierTests(unittest.TestCase):
         self.notifier.show(notify_command())
         self.assertEqual(self.notify_args()["replaces"], 0)
 
+    def test_signals_count_only_from_the_servers_current_name(self):
+        self.notifier.show(notify_command())
+        self.bus.reply((12,))
+        # Another program on the bus sends the server's signals for its id.
+        self.bus.emit_ActivationToken(12, "impostor-token", sender=":1.66")
+        self.bus.emit_ActionInvoked(12, "reconnect", sender=":1.66")
+        self.bus.emit_NotificationClosed(12, 2, sender=":1.66")
+        self.assertEqual(self.actions, [])
+        self.assertEqual(self.notifier.tokens, {})
+        self.assertEqual(self.notifier.slots["sign_in"]["id"], 12)
+        # A token for another program's notification is not kept.
+        self.bus.emit_ActivationToken(99, "someone-elses")
+        self.assertEqual(self.notifier.tokens, {})
+        self.bus.emit_ActivationToken(12, "token-12")
+        self.bus.emit_ActionInvoked(12, "reconnect")
+        self.assertEqual(self.actions, [("reconnect", "token-12")])
+
+    def test_the_server_name_follows_the_name_watch(self):
+        self.watch["vanished"](self.bus, tray.NOTIFICATIONS_NAME)
+        self.assertIsNone(self.notifier.owner)
+        self.notifier.show(notify_command())
+        self.bus.reply((12,))
+        self.bus.emit_ActionInvoked(12, "reconnect")
+        self.assertEqual(self.actions, [], "no server: nothing counts")
+        self.watch["appeared"](self.bus, tray.NOTIFICATIONS_NAME, ":1.20")
+        self.assertEqual(self.notifier.owner, ":1.20")
+        self.bus.emit_ActionInvoked(12, "reconnect")
+        self.assertEqual(self.actions, [], "from the old server's name")
+        self.bus.emit_ActionInvoked(12, "reconnect", sender=":1.20")
+        self.assertEqual(self.actions, [("reconnect", None)])
+
     def test_follows_the_servers_capabilities(self):
-        self.watch["appeared"](self.bus, tray.NOTIFICATIONS_NAME, ":1.5")
+        self.watch["appeared"](self.bus, tray.NOTIFICATIONS_NAME, FakeBus.SERVER)
         self.assertEqual(self.bus.calls[-1], ("GetCapabilities", None))
         self.bus.reply((["body", "body-markup"],))
         self.notifier.show(notify_command())

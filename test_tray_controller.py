@@ -11,6 +11,8 @@ import json
 import os
 import shutil
 import signal
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -99,6 +101,17 @@ class ControllerTestCase(unittest.TestCase):
     def scenario(self, name):
         return status_fixtures.scenarios(self.clock.now, self.clock.mono)[name]
 
+    def write_reauth_pid(self):
+        """Write reauth.pid for a live process that looks like 'bash .../icloudctl reauth'."""
+        script = os.path.join(self.dir, "icloudctl")
+        with open(script, "w") as handle:
+            handle.write("import time\ntime.sleep(60)\n")
+        proc = subprocess.Popen([sys.executable, script, "reauth"], stdin=subprocess.DEVNULL)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        with open(self.reauth_path, "w") as handle:
+            handle.write("%d\n" % proc.pid)
+
     def write_status(self, snapshot):
         fd = os.open(self.status_path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as handle:
@@ -182,9 +195,13 @@ class TickTests(ControllerTestCase):
         self.assertEqual(self.ui.view["state_id"], "status_unavailable")
 
     def test_reauth_pid_file_shows_signing_in(self):
+        self.write_reauth_pid()
+        self.assertEqual(self.show("stopped")["state_id"], "signing_in")
+
+    def test_a_reauth_pid_file_naming_another_program_is_ignored(self):
         with open(self.reauth_path, "w") as handle:
             handle.write("%d\n" % os.getpid())
-        self.assertEqual(self.show("stopped")["state_id"], "signing_in")
+        self.assertEqual(self.show("stopped")["state_id"], "stopped")
 
     def test_errors_never_stop_the_tick_and_show_after_three(self):
         self.show("idle")
@@ -244,8 +261,7 @@ class ActionTests(ControllerTestCase):
         self.assertEqual(self.actions.calls[-1][0], "start")
 
     def test_stale_or_hidden_rows_do_nothing(self):
-        with open(self.reauth_path, "w") as handle:
-            handle.write("%d\n" % os.getpid())
+        self.write_reauth_pid()
         self.assertEqual(self.show("signing-in")["state_id"], "signing_in")
         for key in ("restart", "check_now", "open_folder", "primary1", "headline", "nonsense"):
             self.controller.activate(key)

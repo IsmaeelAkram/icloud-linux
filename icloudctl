@@ -46,6 +46,7 @@ systemd_quote_arg() {
   value=${value//\\/\\\\}
   value=${value//\"/\\\"}
   value=${value//%/%%}
+  value=${value//\$/\$\$}
   printf '"%s"' "$value"
 }
 

@@ -112,15 +112,16 @@ X-GNOME-Autostart-enabled=true
 def systemd_words(line):
     """Split a systemd command line the way systemd does for these simple cases.
 
-    Handles double-quoted words with backslash escapes and the %% specifier.
+    Handles double-quoted words with backslash escapes, the %% specifier and
+    $$ (a lone $ would expand a variable).
     """
     words, word, quoted, index = [], None, False, 0
     while index < len(line):
         char = line[index]
-        if char == "%":
-            if line[index + 1:index + 2] != "%":
-                raise ValueError("unescaped specifier in %r" % line)
-            char, index = "%", index + 1
+        if char in "%$":
+            if line[index + 1:index + 2] != char:
+                raise ValueError("unescaped %s in %r" % (char, line))
+            index += 1
         elif quoted and char == "\\":
             index += 1
             char = line[index]
@@ -242,6 +243,20 @@ class TrayCommandTests(unittest.TestCase):
         line = [line for line in self.read(self.unit_file).splitlines() if line.startswith("ExecStart=")][0]
         self.assertEqual(systemd_words(line[len("ExecStart="):]),
                          [self.tray_python, "-sEu", os.path.join(self.repo, "tray.py")])
+
+    def test_a_dollar_in_the_checkout_path_is_not_expanded(self):
+        moved = os.path.join(self.root, "my $HOME repo 100%")
+        os.rename(self.repo, moved)
+        self.repo = moved
+        result = self.icloudctl("tray", "enable")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        line = [line for line in self.read(self.unit_file).splitlines() if line.startswith("ExecStart=")][0]
+        self.assertIn("my $$HOME repo 100%%", line)
+        self.assertEqual(systemd_words(line[len("ExecStart="):]),
+                         [self.tray_python, "-sEu", os.path.join(moved, "tray.py")])
+        status = self.icloudctl("tray", "status")
+        self.assertIn("Status icon:   enabled", status.stdout)
+        self.assertNotIn("another checkout", status.stdout)
 
     def test_enable_checks_first_then_reloads_before_restarting(self):
         self.write(self.manager_env, "WAYLAND_DISPLAY=wayland-0\n")
@@ -401,7 +416,8 @@ class TrayCommandTests(unittest.TestCase):
         self.assertIn("Status icon:   disabled", result.stdout)
         self.assertIn("Panel support: OK (org.kde.StatusNotifierWatcher)", result.stdout)
         self.assertIn("Dependencies:  OK (PyGObject 3.48.2, GTK 3.24, AyatanaAppIndicator3 0.1)", result.stdout)
-        self.assertIn("iCloud Drive:  iCloud Drive is running", result.stdout)
+        # systemctl show fails here and there is no status file.
+        self.assertIn("iCloud Drive:  iCloud Drive status unavailable", result.stdout)
 
     def test_status_enabled_and_running_exits_0(self):
         self.write(self.manager_env, "DISPLAY=:0\n")
