@@ -55,9 +55,10 @@ cookie_dir: "~/.config/icloud-linux/cookies"
 # true (default)  — background threads poll iCloud on upload_interval_seconds
 #                   and remote_refresh_interval_seconds schedules automatically.
 # false           — background threads are NOT started.  The driver mounts and
-#                   waits; run 'icloudctl sync' to pull the latest remote
-#                   changes on demand.  Good for low-churn libraries where
-#                   constant polling is wasteful.
+#                   waits; run 'icloudctl sync' to upload pending local
+#                   changes and then check iCloud for changes on demand.
+#                   Good for low-churn libraries where constant polling is
+#                   wasteful.
 auto_sync: true
 
 # Revalidate on open (opt-in).
