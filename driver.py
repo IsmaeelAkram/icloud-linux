@@ -6,7 +6,9 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import signal
 import shutil
 import sqlite3
@@ -15,11 +17,12 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 import fuse
+import pyicloud.exceptions
 import yaml
 from fuse import Fuse
 from pyicloud import PyiCloudService
@@ -31,6 +34,14 @@ from pyicloud.exceptions import (
     PyiCloudFailedLoginException,
 )
 from pyicloud.services.drive import DriveNode
+
+try:  # Both ship with pyicloud; classify_icloud_error() copes without them.
+    import requests.exceptions as requests_exceptions
+    import urllib3.exceptions as urllib3_exceptions
+except ImportError:
+    requests_exceptions = urllib3_exceptions = None
+
+import icloud_status
 
 
 if not hasattr(fuse, "__version__"):
@@ -57,9 +68,30 @@ def normalize_icloud_paths(paths):
     return [normalize_icloud_path(path) for path in paths]
 
 
+def is_desktop_trash_path(path):
+    """Return True for a freedesktop.org trash directory at the mount root.
+
+    Linux file managers (GNOME Files, Dolphin, Thunar, ...) trash files on a
+    mounted filesystem by moving them into ``$topdir/.Trash/$uid`` or
+    ``$topdir/.Trash-$uid``. Any uid is matched; nothing is hard-coded.
+
+    These directories are kept local-only: they live in the local mirror,
+    are never uploaded, and are ignored when crawling iCloud. Moving a file
+    into one counts as deleting it from iCloud Drive.
+    """
+    parts = normalize_icloud_path(path).split("/")
+    if len(parts) < 2:
+        return False
+    top = parts[1]
+    return top == ".Trash" or top.startswith(".Trash-")
+
+
 def path_allowed(path, sync_paths, exclude_paths):
     """Return whether a path is within the configured synchronization boundary."""
     path = normalize_icloud_path(path)
+
+    if is_desktop_trash_path(path):
+        return False
 
     for prefix in exclude_paths:
         if prefix == "/" or path == prefix or path.startswith(prefix + "/"):
@@ -71,6 +103,160 @@ def path_allowed(path, sync_paths, exclude_paths):
         prefix == "/" or path == prefix or path.startswith(prefix + "/")
         for prefix in sync_paths
     )
+
+
+def _exception_types(module, *names):
+    """Return the named exception classes that *module* defines, skipping missing ones."""
+    found = (getattr(module, name, None) for name in names)
+    return tuple(cls for cls in found if isinstance(cls, type))
+
+
+# PyiCloudAccountLockedException subclasses PyiCloudFailedLoginException.
+_AUTH_ERRORS = (
+    PyiCloud2FARequiredException,
+    PyiCloud2SARequiredException,
+    PyiCloudAuthRequiredException,
+    PyiCloudFailedLoginException,
+)
+# Older pyicloud releases do not define every class looked up here.
+_TERMS_ERRORS = _exception_types(pyicloud.exceptions, "PyiCloudAcceptTermsException")
+# PyiCloudConnectionException subclasses PyiCloudAPIResponseException, so this
+# check has to run before the status-code rules. The builtin TimeoutError is
+# left out: since Python 3.11 it is also what a concurrent.futures wait raises.
+_NETWORK_ERRORS = (
+    _exception_types(pyicloud.exceptions, "PyiCloudConnectionException")
+    + _exception_types(requests_exceptions, "ConnectionError", "Timeout")
+    + _exception_types(urllib3_exceptions, "HTTPError")
+    + (ConnectionError,)
+)
+
+
+def _error_status_code(exc):
+    """Return the numeric status code pyicloud attached to *exc*, or None."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        return int(code)
+    if isinstance(code, str) and code.strip().isdigit():
+        return int(code)
+    return None
+
+
+def _classify_one(exc):
+    """Return the classify_icloud_error() category of *exc*, ignoring its cause.
+
+    An expired web session arrives as a generic PyiCloudAPIResponseException
+    with code 421 (or 450), not as a typed exception. pyicloud gives 409 and
+    500 the same "Authentication required for Account." reason, but those
+    also mean a deleted document or a transient server error, so only the
+    code and the missing-token message count as auth.
+    """
+    if isinstance(exc, _AUTH_ERRORS):
+        return "auth"
+    if isinstance(exc, _TERMS_ERRORS):
+        return "terms"
+    if isinstance(exc, _NETWORK_ERRORS):
+        return "network"
+    code = _error_status_code(exc)
+    message = str(exc).lower()
+    if code in (421, 450) or "x-apple-webauth-token" in message:
+        return "auth"
+    if code in (429, 503) or "throttl" in message:
+        return "throttled"
+    if (code is not None and code >= 500) or "<html" in message or "<!doctype html" in message:
+        return "server"
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "disk"
+    if isinstance(exc, ImportError) or "could not find a suitable tls ca certificate bundle" in message:
+        return "environment"
+    return "other"
+
+
+def classify_icloud_error(exc):
+    """Sort an error from an iCloud request into a coarse category.
+
+    Returns "auth", "terms", "network", "throttled", "server", "disk",
+    "environment" or "other". An error that is "other" by itself but was
+    raised from another one ("raise ... from exc") gets the category of that
+    cause, so wrappers such as pyicloud's "Request failed to iCloud" keep the
+    reason underneath. The implicit __context__ is not followed: it is set for
+    any error raised while another one was being handled, related or not.
+    """
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        category = _classify_one(exc)
+        if category != "other":
+            return category
+        exc = getattr(exc, "__cause__", None)
+    return "other"
+
+
+def _error_summary(exc, limit=200):
+    """Return *exc* as one line, without any JSON or HTML body pyicloud appended."""
+    text = " ".join(str(exc).split())
+    for marker in ("{", "<"):
+        text = text.split(marker, 1)[0]
+    return text.rstrip(" :")[:limit] or type(exc).__name__
+
+
+class ReauthRequired(RuntimeError):
+    """Signing in needs a person at a terminal, for example to enter a 2FA code."""
+
+
+# Older pyicloud releases do not define this one. It subclasses
+# PyiCloudFailedLoginException, so _sign_in_failure_reason() checks it first.
+_ACCOUNT_LOCKED_ERRORS = _exception_types(pyicloud.exceptions, "PyiCloudAccountLockedException")
+
+# A service started at boot often runs before DNS or Wi-Fi is up, so it keeps
+# trying to reach iCloud for this long before it gives up. When each attempt
+# fails quickly, they start at 0, 5, 15, 35, 75 and 120 s.
+STARTUP_NETWORK_WAIT_SECONDS = 120
+
+# What to do about each ICloudFS.auth_failure reason. ICloudFS._sign_in_advice()
+# fills in {config_path}.
+SIGN_IN_ADVICE = {
+    "offline_at_startup": (
+        "Couldn't reach iCloud at startup; serving cached files read-only. "
+        "Run './icloudctl restart' once the network is back."
+    ),
+    "terms_required": "Apple's iCloud terms changed. Run './icloudctl reauth --accept-terms'.",
+    "account_locked": (
+        "The Apple Account is locked. Unlock it at iforgot.apple.com, then run './icloudctl reauth'."
+    ),
+    # pyicloud also reports some failures of Apple's sign-in service this way.
+    "bad_credentials": (
+        "Apple did not accept the Apple ID or password, or its sign-in service failed (see the error "
+        "above). Correct the username or password in {config_path} if needed, then run "
+        "'./icloudctl reauth'."
+    ),
+    "reauth_required": "iCloud needs you to sign in again. Run './icloudctl reauth'.",
+    "server_error": "Apple's servers returned an error; try './icloudctl restart' later.",
+    "environment_error": (
+        "This program's files are missing or changed. Run './icloudctl restart'; "
+        "if the checkout was moved, run './icloudctl init' from its new location first."
+    ),
+    "unknown": "See the error above; if it persists, run './icloudctl reauth'.",
+}
+
+
+def _sign_in_failure_reason(exc):
+    """Return the SIGN_IN_ADVICE key for an error that stopped ICloudFS.init_icloud()."""
+    category = classify_icloud_error(exc)
+    if category == "network":
+        return "offline_at_startup"
+    if category == "terms":
+        return "terms_required"
+    if isinstance(exc, _ACCOUNT_LOCKED_ERRORS):
+        return "account_locked"
+    if isinstance(exc, PyiCloudFailedLoginException):
+        return "bad_credentials"
+    if isinstance(exc, ReauthRequired) or category == "auth":
+        return "reauth_required"
+    if category in ("throttled", "server"):
+        return "server_error"
+    if category == "environment":
+        return "environment_error"
+    return "unknown"
 
 
 class Stat(fuse.Stat):
@@ -116,6 +302,69 @@ def sha256_file(path):
 
 def row_to_dict(row):
     return dict(row) if row is not None else None
+
+
+_TRUE_WORDS = ("true", "yes", "on")
+_FALSE_WORDS = ("false", "no", "off")
+
+
+def config_flag(config, key, default, logger=None):
+    """Return config[key] as a boolean: true/false, or yes/no/on/off as text.
+
+    A quoted "false" counts as false. Anything else logs a warning and gives
+    *default*.
+    """
+    value = config.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in _TRUE_WORDS + _FALSE_WORDS:
+        return value.strip().lower() in _TRUE_WORDS
+    if logger is not None:
+        logger.warning("Config: %s should be true or false, not %r; using %s", key, value, str(default).lower())
+    return default
+
+
+def short_error(exc, limit=200):
+    """Return a one-line description of *exc*, at most *limit* characters."""
+    text = " ".join(str(exc).split()) or type(exc).__name__
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+# Result of the last "Sync Now" (SIGUSR1), read by 'icloudctl sync' (sync.py).
+SYNC_MARKER_PATH = os.path.expanduser("~/.local/state/icloud-linux/sync_done")
+
+
+def write_sync_marker(path, result, started_at, started_monotonic):
+    """Atomically write the result of a "Sync Now" run for 'icloudctl sync'.
+
+    The *_monotonic fields are time.monotonic() readings. CLOCK_MONOTONIC is
+    system-wide on Linux and does not step with the wall clock, so sync.py
+    compares them with its own readings.
+    """
+    marker = {
+        "started_at": started_at,
+        "completed_at": time.time(),
+        "started_monotonic": started_monotonic,
+        "completed_monotonic": time.monotonic(),
+        "ok": bool(result.get("ok")),
+        "refresh_ok": bool(result.get("refresh_ok")),
+        "uploads_remaining": int(result.get("uploads_remaining") or 0),
+        "folders_failed": int(result.get("folders_failed") or 0),
+        "error": result.get("error"),
+    }
+    if result.get("advice"):
+        # What to do about the error; sync.py prints it instead of its own hint.
+        marker["advice"] = result["advice"]
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".sync_done.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(marker, handle)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
 
 class NamedFileStream:
@@ -268,6 +517,14 @@ class SyncState:
             row = self.conn.execute("SELECT COUNT(*) AS count FROM entries").fetchone()
         return int(row["count"])
 
+    def count_dirty(self):
+        """Count entries with local changes or deletions not yet uploaded (uses the index)."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS count FROM entries WHERE dirty = 1 OR tombstone = 1"
+            ).fetchone()
+        return int(row["count"])
+
     def list_unhydrated_paths(self):
         with self.lock:
             rows = self.conn.execute(
@@ -289,6 +546,25 @@ class SyncState:
                 """
             ).fetchall()
         return [self._decode_entry(dict(row)) for row in rows]
+
+    def has_unsynced_descendants(self, path):
+        """Return True if anything below *path* has local changes not yet uploaded.
+
+        Local deletions (tombstones) don't count.
+        """
+        prefix = path.rstrip("/") + "/"
+        with self.lock:
+            # substr() rather than LIKE, which would treat "_" and "%" in
+            # folder names as wildcards and ignore case.
+            row = self.conn.execute(
+                """
+                SELECT 1 FROM entries
+                WHERE dirty = 1 AND tombstone = 0 AND substr(path, 1, ?) = ?
+                LIMIT 1
+                """,
+                (len(prefix), prefix),
+            ).fetchone()
+        return row is not None
 
     def mark_hydrated(self, path, local_sha256=None, size=None, mtime=None):
         with self.lock:
@@ -588,6 +864,15 @@ class SyncState:
         return entry
 
 
+# write_atomic_bytes() and write_atomic_stream() write to a temporary file in
+# <cache_dir>/tmp and then move it into the mirror. A process killed in
+# between leaves the file behind, and LocalMirror removes those at startup.
+# Older versions used mkstemp()'s default names. cache_dir is configurable,
+# so other files in tmp/ are left alone.
+PARTIAL_FILE_PREFIX = ".icloud-partial-"
+LEGACY_PARTIAL_FILE_NAME = re.compile(r"^tmp[a-z0-9_]{8}$")
+
+
 class LocalMirror:
     def __init__(self, cache_dir):
         self.cache_dir = cache_dir
@@ -595,6 +880,24 @@ class LocalMirror:
         self.tmp_dir = os.path.join(cache_dir, "tmp")
         os.makedirs(self.root, exist_ok=True)
         os.makedirs(self.tmp_dir, exist_ok=True)
+        self._remove_leftover_tmp_files()
+
+    def _remove_leftover_tmp_files(self):
+        try:
+            entries = list(os.scandir(self.tmp_dir))
+        except OSError:
+            return
+        for entry in entries:
+            if not (
+                entry.name.startswith(PARTIAL_FILE_PREFIX)
+                or LEGACY_PARTIAL_FILE_NAME.match(entry.name)
+            ):
+                continue
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    os.unlink(entry.path)
+            except OSError:
+                pass
 
     def local_path(self, path):
         normalized = os.path.normpath(path)
@@ -630,7 +933,7 @@ class LocalMirror:
     def write_atomic_bytes(self, path, content, mtime=None):
         self.ensure_parent(path)
         local = self.local_path(path)
-        fd, tmp_path = tempfile.mkstemp(dir=self.tmp_dir)
+        fd, tmp_path = tempfile.mkstemp(dir=self.tmp_dir, prefix=PARTIAL_FILE_PREFIX)
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(content)
@@ -644,7 +947,7 @@ class LocalMirror:
     def write_atomic_stream(self, path, source, mtime=None, chunk_size=IO_CHUNK_SIZE):
         self.ensure_parent(path)
         local = self.local_path(path)
-        fd, tmp_path = tempfile.mkstemp(dir=self.tmp_dir)
+        fd, tmp_path = tempfile.mkstemp(dir=self.tmp_dir, prefix=PARTIAL_FILE_PREFIX)
         try:
             with os.fdopen(fd, "wb") as handle:
                 shutil.copyfileobj(source, handle, length=chunk_size)
@@ -724,7 +1027,31 @@ class LocalMirror:
         return sha256_file(self.local_path(path))
 
 
+class RemoteCrawlError(RuntimeError):
+    """The crawl could not read the remote root, so nothing from it may be applied."""
+
+
+class CrawlAborted(RuntimeError):
+    """The crawl stopped before it finished (for example because the engine is stopping)."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class ICloudSyncEngine:
+    # How long the remote crawl waits for one folder listing before skipping it.
+    CRAWL_FOLDER_TIMEOUT_SECONDS = 60
+    # An upload whose remote parent folder is missing is skipped on every
+    # pass; this is how often that is logged per path.
+    UPLOAD_BLOCKED_LOG_SECONDS = 300
+    # Read by the status publisher (icloud_status.py). Each crawl replaces
+    # crawl_status whole, so a reader never sees a half-updated dict.
+    crawl_status = None
+    crawl_last = None
+    crawl_generation = 0
+    last_upload_scan_at = None
+
     def __init__(
         self,
         api,
@@ -739,6 +1066,9 @@ class ICloudSyncEngine:
         sync_paths=None,
         exclude_paths=None,
         auto_sync=True,
+        revalidate_on_open=False,
+        revalidate_ttl_seconds=30,
+        revalidate_timeout_seconds=10,
     ):
         self.api = api
         self.mirror = mirror
@@ -756,6 +1086,12 @@ class ICloudSyncEngine:
         self.executor = ThreadPoolExecutor(max_workers=self.warmup_workers, thread_name_prefix="warmup")
         self.stop_event = threading.Event()
         self.refresh_now_event = threading.Event()
+        # Held around a whole remote crawl + apply, so a manual sync never
+        # overlaps the startup or scheduled crawl.
+        self.crawl_lock = threading.Lock()
+        # Held around an upload pass, so the upload thread and a manual sync
+        # never upload the same entry at the same time.
+        self.upload_lock = threading.Lock()
         self.path_locks = {}
         self.path_locks_lock = threading.Lock()
         self.scheduled_downloads = set()
@@ -766,22 +1102,137 @@ class ICloudSyncEngine:
         self.hydration_total = 0
         self.hydration_completed = 0
         self.hydration_progress_lock = threading.Lock()
-        # Reentrant: shutdown() runs on the main thread from three places (the
-        # finally: after fs.main(), the atexit hook, and the SIGTERM/SIGINT
-        # handler). Python runs signal handlers on the main thread, so a signal
-        # arriving while shutdown() is already in progress re-enters it. With a
-        # plain Lock that self-deadlocks against a frame that can never resume.
+        # Session health, shared by the sync threads and FUSE threads. The
+        # monotonic twin orders the expiry against request start times.
+        self.api_state_lock = threading.Lock()
+        self.auth_expired_since = None
+        self.auth_expired_since_mono = None
+        self.last_api_ok_at = None
+        self.environment_error = None
+        # shutdown() can be called from the icloud-control thread (stop
+        # signal), from main()'s finally after fs.main() and from the atexit
+        # hook, sometimes at the same time. The lock serializes those calls,
+        # and only the first one does the work.
         self.shutdown_lock = threading.RLock()
         self.is_shutdown = False
         # PyiCloud downloads appear sensitive to concurrent use of one session.
         self.download_semaphore = threading.Semaphore(1)
+        # Transfers waiting or running, for the status file. transfers_lock is
+        # a leaf: nothing else is acquired while it is held.
+        self.transfers = {}
+        self.transfers_lock = threading.Lock()
+        self.upload_blocked_logged = {}
+        # Open-time revalidation: when enabled, opening an already-hydrated,
+        # clean file first asks iCloud for that file's parent folder listing
+        # (one request) and re-downloads the file if the remote copy changed.
+        self.revalidate_on_open = bool(revalidate_on_open)
+        self.revalidate_ttl_seconds = max(0, int(revalidate_ttl_seconds))
+        self.revalidate_timeout_seconds = max(1, int(revalidate_timeout_seconds))
+        self.revalidated_at = {}
+        self.revalidate_lock = threading.Lock()
+        self.revalidate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-revalidate")
 
     def _log_sync(self, event, level=logging.INFO, **fields):
+        icloud_status.note(event, fields, level)
         details = " ".join(f"{key}={value!r}" for key, value in fields.items() if value is not None)
         if details:
             self.logger.log(level, "sync %s %s", event, details)
             return
         self.logger.log(level, "sync %s", event)
+
+    @contextmanager
+    def _transfer(self, kind, path, size=None, state="active", cause=None):
+        """Show a transfer in the status file while the block runs.
+
+        *cause* defaults to icloud_status.current_cause(). Yields the entry;
+        the caller may set "state" and "active_since" under transfers_lock.
+        Removed on exit, whatever the outcome.
+        """
+        now = time.time()
+        entry = {
+            "kind": kind,
+            "state": state,
+            "cause": cause or icloud_status.current_cause(),
+            "path": path,
+            "started_at": now,
+            "active_since": now if state == "active" else None,
+            "size": size,
+        }
+        key = object()
+        with self.transfers_lock:
+            self.transfers[key] = entry
+        try:
+            yield entry
+        finally:
+            with self.transfers_lock:
+                self.transfers.pop(key, None)
+
+    @contextmanager
+    def _download_slot(self, path, size):
+        """Take the one download slot, showing the download as waiting until it is free."""
+        with self._transfer("download", path, size, state="waiting") as entry:
+            with self.download_semaphore:
+                with self.transfers_lock:
+                    entry["state"] = "active"
+                    entry["active_since"] = time.time()
+                yield
+
+    def _crawl_begin(self, reason):
+        self.crawl_generation += 1
+        self.crawl_status = {
+            "running": True,
+            "reason": reason,
+            "generation": self.crawl_generation,
+            "started_at": time.time(),
+            "folders_scanned": 0,
+            "entries_found": 0,
+        }
+
+    def _crawl_progress(self, folders_scanned, entries_found):
+        status = self.crawl_status
+        if status and status.get("running"):
+            self.crawl_status = dict(status, folders_scanned=folders_scanned, entries_found=entries_found)
+
+    def _crawl_end(self, crawl, applied=None, error=None, cancelled=False):
+        status = self.crawl_status or {}
+        now = time.time()
+        started = status.get("started_at") or now
+        applied = applied if isinstance(applied, dict) else {}
+        counts = {}
+        for name in ("added", "changed", "removed", "detached", "conflicts"):
+            value = applied.get(name, 0)
+            counts[name] = value if isinstance(value, int) else 0
+        samples = applied.get("samples")
+        self.crawl_last = {
+            "generation": status.get("generation"),
+            "reason": status.get("reason"),
+            "completed_at": now,
+            "duration_s": round(now - started, 1),
+            "complete": bool(crawl.get("complete", True)) and error is None and not cancelled,
+            "cancelled": cancelled,
+            "folders": crawl.get("folders", status.get("folders_scanned")),
+            "folders_failed": crawl.get("folders_failed"),
+            "entries": crawl.get("entries", status.get("entries_found")),
+            "applied": counts,
+            "samples": [name for name in samples if isinstance(name, str)] if isinstance(samples, list) else [],
+            "error": error,
+        }
+        self.crawl_status = {"running": False, "generation": status.get("generation")}
+
+    @contextmanager
+    def _tracking_crawl(self, reason, crawl):
+        """Publish a crawl's progress and outcome. The block sets tracked["applied"]."""
+        self._crawl_begin(reason)
+        tracked = {}
+        try:
+            yield tracked
+        except CrawlAborted as exc:
+            self._crawl_end(crawl, tracked.get("applied"), error=str(exc), cancelled=True)
+            raise
+        except BaseException as exc:
+            self._crawl_end(crawl, tracked.get("applied"), error=short_error(exc))
+            raise
+        self._crawl_end(crawl, tracked.get("applied"))
 
     def start(self):
         if self.has_persistent_cache():
@@ -791,15 +1242,34 @@ class ICloudSyncEngine:
                 self._schedule_all_unhydrated()
         else:
             self.logger.info("Persistent cache not initialized yet; performing first remote crawl")
-            self.initial_scan()
-            if self.warmup_mode == "background":
+            first_crawl_ok = True
+            try:
+                self.initial_scan()
+            except CrawlAborted as exc:
+                # A stop was requested: start nothing.
+                self.logger.info("First remote crawl stopped: %s", exc)
+                return
+            except Exception as exc:
+                self._note_api_error(exc, "first crawl")
+                # Exiting here makes systemd restart the service, which signs
+                # in to Apple again every RestartSec (15s) for as long as the
+                # crawl keeps failing. Keep running with what was applied.
+                first_crawl_ok = False
+                self.logger.exception(
+                    "First remote crawl failed; %s",
+                    "the background refresh will retry it"
+                    if self.auto_sync
+                    else "auto_sync is off, so restart the service to retry it",
+                )
+            # A failed crawl that applied nothing leaves nothing to warm up.
+            if self.warmup_mode == "background" and (first_crawl_ok or self.state.count_entries()):
                 self._schedule_all_unhydrated()
         if self.auto_sync:
             self._start_background_threads()
         else:
             self.logger.info(
                 "auto_sync disabled — background upload/refresh threads not started. "
-                "Use 'icloudctl sync' to trigger a one-shot refresh on demand."
+                "Use 'icloudctl sync' to upload local changes and check iCloud for changes on demand."
             )
 
     def _start_background_threads(self):
@@ -822,10 +1292,11 @@ class ICloudSyncEngine:
                 self.scheduled_downloads.clear()
             for timer in timers:
                 timer.cancel()
-            try:
-                self.executor.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                self.executor.shutdown(wait=False)
+            for pool in (self.executor, self.revalidate_executor):
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    pool.shutdown(wait=False)
             for thread in list(self.threads):
                 thread.join(timeout=1)
 
@@ -834,10 +1305,31 @@ class ICloudSyncEngine:
 
     def initial_scan(self):
         crawl_started_at = int(time.time())
-        snapshot = self._crawl_remote_snapshot()
-        self._apply_remote_snapshot(snapshot, crawl_started_at=crawl_started_at)
+        crawl = {}
+        with self._tracking_crawl("initial", crawl) as tracked:
+            snapshot = self._crawl_remote_snapshot(result=crawl)
+            tracked["applied"] = self._apply_remote_snapshot(
+                snapshot, crawl_started_at=crawl_started_at, crawl=crawl
+            )
+
+    def _forget_desktop_trash_entries(self):
+        """Stop tracking anything under a root desktop trash dir.
+
+        Older versions synced ``/.Trash-<uid>`` like any other folder. Those
+        entries are dropped from the sync state (so they stop uploading); the
+        local files stay in place as the local trash. A copy already uploaded
+        to iCloud is left there untouched.
+        """
+        forgotten = 0
+        for entry in self.state.list_entries():
+            if is_desktop_trash_path(entry["path"]):
+                self.state.remove_entry(entry["path"])
+                forgotten += 1
+        if forgotten:
+            self.logger.info("Stopped syncing %s entries under local desktop trash", forgotten)
 
     def _reconcile_persistent_cache(self):
+        self._forget_desktop_trash_entries()
         entries = self.state.list_entries()
         missing_files = 0
         recreated_dirs = 0
@@ -944,7 +1436,7 @@ class ICloudSyncEngine:
                 size=entry.get("size"),
             )
             self.logger.debug("Hydrating %s", path)
-            with self.download_semaphore:
+            with self._download_slot(path, entry.get("size")):
                 self.logger.debug(
                     "Hydrating file path=%s drivewsid=%s docwsid=%s zone=%s size=%s",
                     path,
@@ -953,43 +1445,211 @@ class ICloudSyncEngine:
                     entry.get("remote_zone"),
                     entry.get("size"),
                 )
+                request_started = time.monotonic()
                 node = self._node_from_entry(entry)
                 with closing(node.open(stream=True)) as response:
                     self.mirror.write_atomic_stream(path, response.raw, entry["mtime"])
             stats = self.mirror.stat_local(path)
             checksum = self.mirror.file_sha256(path)
             self.state.mark_hydrated(path, checksum, stats.st_size, int(stats.st_mtime))
+            self._note_api_ok(request_started)
             self._log_sync("hydrate-complete", level=logging.INFO, path=path, source="remote", size=stats.st_size)
 
-    def _crawl_remote_snapshot(self):
+    def revalidate_file(self, path):
+        """Re-check one hydrated file against iCloud before it is served.
+
+        If the remote copy changed, the new version is downloaded (atomically
+        replacing the local file) before returning. Returns True if the file
+        was refreshed, False otherwise. Never raises: on any failure the
+        existing local copy keeps being served and the regular metadata crawl
+        picks the change up later.
+        """
+        if not self.revalidate_on_open or self.is_shutdown:
+            return False
+        if not self._path_allowed(path):
+            return False
+        if self.auth_expired_since is not None:
+            # Every request fails the same way until the next sign-in.
+            return False
+        entry = self.state.get_entry(path)
+        if (
+            not entry
+            or entry["type"] != "file"
+            or entry["tombstone"]
+            or entry["dirty"]
+            or not entry["hydrated"]
+            or not entry["remote_drivewsid"]
+        ):
+            return False
+
+        now = time.monotonic()
+        with self.revalidate_lock:
+            last = self.revalidated_at.get(path)
+            if last is not None and now - last < self.revalidate_ttl_seconds:
+                return False
+            self.revalidated_at[path] = now
+
+        parent_path = os.path.dirname(path) or "/"
+        name = os.path.basename(path)
+        request_started = time.monotonic()
+        try:
+            future = self.revalidate_executor.submit(self._refresh_child_meta, parent_path, name)
+            meta = future.result(timeout=self.revalidate_timeout_seconds)
+        except KeyError:
+            # Gone (or renamed) remotely; the next metadata crawl handles that.
+            self._log_sync("revalidate-missing", level=logging.INFO, path=path)
+            return False
+        except Exception as exc:
+            category = self._note_api_error(exc, "revalidate", path)
+            self._log_sync(
+                "revalidate-failed",
+                level=logging.DEBUG if category in ("auth", "terms") else logging.WARNING,
+                path=path,
+                error=str(exc) or type(exc).__name__,
+            )
+            return False
+        self._note_api_ok(request_started)
+
+        with self._path_lock(path):
+            fresh = self.state.get_entry(path)
+            if not fresh or fresh["dirty"] or fresh["tombstone"]:
+                return False
+            if meta["type"] != "file":
+                return False
+            # Apps that "safe save" (e.g. Microsoft Word, many editors) write a
+            # new document and swap it into place, so iCloud reports a new item
+            # id at the same path. Treat that as a content change.
+            replaced = fresh["remote_drivewsid"] != meta["remote_drivewsid"]
+            if replaced:
+                self._log_sync(
+                    "revalidate-replaced",
+                    level=logging.INFO,
+                    path=path,
+                    old_drivewsid=fresh["remote_drivewsid"],
+                    new_drivewsid=meta["remote_drivewsid"],
+                )
+            changed = (
+                replaced
+                or fresh["remote_etag"] != meta["remote_etag"]
+                or fresh["size"] != meta["size"]
+                or fresh["mtime"] != meta["mtime"]
+            )
+            if not changed:
+                self._log_sync("revalidate-fresh", level=logging.DEBUG, path=path)
+                return False
+            self._log_sync(
+                "revalidate-stale",
+                level=logging.INFO,
+                path=path,
+                old_etag=fresh["remote_etag"],
+                new_etag=meta["remote_etag"],
+            )
+            # Point the entry at the new remote version but leave the old bytes
+            # on disk; ensure_local_file replaces them atomically on success.
+            self.state.upsert_entry(
+                {
+                    **meta,
+                    "path": path,
+                    "hydrated": False,
+                    "dirty": False,
+                    "tombstone": False,
+                    "local_sha256": None,
+                    "last_synced_at": fresh.get("last_synced_at"),
+                    "synced_path": path,
+                }
+            )
+
+        try:
+            # Runs on the FUSE thread; the status file reports it as a refresh.
+            with icloud_status.cause("revalidate"):
+                self.ensure_local_file(path)
+        except Exception as exc:
+            with self._path_lock(path):
+                current = self.state.get_entry(path)
+                if current and not current["dirty"] and not current["hydrated"]:
+                    # Roll back so the previous local copy keeps being served.
+                    self.state.upsert_entry(dict(fresh))
+            self._log_sync("revalidate-download-failed", level=logging.WARNING, path=path, error=str(exc) or type(exc).__name__)
+            return False
+        self._log_sync("revalidate-refreshed", level=logging.INFO, path=path)
+        return True
+
+    def _crawl_remote_snapshot(self, result=None):
+        """Return {drivewsid: meta} for every remote entry the crawl could list.
+
+        If *result* is a dict it is filled with a summary of the crawl. Its
+        "complete" key is False when a folder below the root could not be
+        listed: entries missing from such a snapshot may still exist remotely.
+        Raises RemoteCrawlError if the root cannot be read or listed, and
+        CrawlAborted if the engine stops during the crawl.
+        """
+        crawl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
+        try:
+            return self._crawl_folders(crawl_executor, result)
+        finally:
+            # Don't wait: a listing that timed out may still be running.
+            try:
+                crawl_executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                crawl_executor.shutdown(wait=False)
+
+    def _crawl_folders(self, crawl_executor, result):
         self.logger.info("Starting remote metadata crawl")
         snapshot = {}
         queue = deque()
-        root = self.api.drive.root
+        try:
+            root = self.api.drive.root
+        except Exception as exc:
+            raise RemoteCrawlError(f"Could not read the iCloud Drive root: {exc}") from exc
         queue.append((root, "/"))
         started_at = time.time()
         last_progress_log = started_at
         scanned_folders = 0
-        _crawl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
-        FOLDER_TIMEOUT = 60  # seconds per folder before giving up
+        failed_folders = []
+        FOLDER_TIMEOUT = self.CRAWL_FOLDER_TIMEOUT_SECONDS
 
         while queue:
+            if self.stop_event.is_set():
+                raise CrawlAborted("stopping")
             node, path = queue.popleft()
             scanned_folders += 1
+            listing_started = time.monotonic()
             try:
-                future = _crawl_executor.submit(node.get_children, True)
+                future = crawl_executor.submit(node.get_children, True)
                 children = future.result(timeout=FOLDER_TIMEOUT)
-            except TimeoutError:
+            except (TimeoutError, FuturesTimeoutError) as exc:
+                # Before Python 3.11, Future.result() raises
+                # concurrent.futures.TimeoutError, not the builtin TimeoutError.
+                if path == "/":
+                    raise RemoteCrawlError(
+                        f"Timed out listing the iCloud Drive root after {FOLDER_TIMEOUT}s"
+                    ) from exc
+                failed_folders.append(path)
+                icloud_status.note_error("enumerate", path, "stalled", exc)
                 self.logger.warning(
                     "Timed out enumerating %s after %ss — skipping folder", path, FOLDER_TIMEOUT
                 )
                 continue
             except Exception as exc:
+                category = self._note_api_error(exc, "enumerate", path)
+                if path == "/":
+                    raise RemoteCrawlError(f"Could not list the iCloud Drive root: {exc}") from exc
+                if category in ("auth", "terms", "environment") and self.has_persistent_cache():
+                    # Every remaining listing would fail the same way. Abort so
+                    # nothing from this partial crawl is applied. A first crawl
+                    # (empty cache) has nothing to protect and keeps going:
+                    # an error escaping start() would stop the driver.
+                    raise
+                failed_folders.append(path)
                 self.logger.error("Failed to enumerate %s: %s", path, exc)
                 continue
+            self._note_api_ok(listing_started)
 
             for child in children:
                 child_path = "/" + child.name if path == "/" else path.rstrip("/") + "/" + child.name
+                if is_desktop_trash_path(child_path):
+                    # Local-only desktop trash; never mirrored from iCloud.
+                    continue
                 meta = self._node_to_meta(child, child_path)
                 snapshot[meta["remote_drivewsid"]] = meta
                 if self._is_directory_type(meta["type"]):
@@ -1010,6 +1670,7 @@ class ICloudSyncEngine:
                             continue
                     queue.append((child, child_path))
 
+            self._crawl_progress(scanned_folders, len(snapshot))
             now = time.time()
             if scanned_folders == 1 or scanned_folders % 25 == 0 or now - last_progress_log >= 5:
                 self.logger.info(
@@ -1020,42 +1681,106 @@ class ICloudSyncEngine:
                 )
                 last_progress_log = now
 
-        self.logger.info(
-            "Remote metadata crawl complete: %s entries across %s folders in %.1fs",
-            len(snapshot),
-            scanned_folders,
-            time.time() - started_at,
-        )
+        if result is not None:
+            result.update(
+                complete=not failed_folders,
+                folders=scanned_folders,
+                folders_failed=len(failed_folders),
+                entries=len(snapshot),
+            )
+        if failed_folders:
+            named = ", ".join(failed_folders[:3])
+            if len(failed_folders) > 3:
+                named += " and %s more" % (len(failed_folders) - 3)
+            self.logger.warning(
+                "Remote metadata crawl incomplete: %s of %s folders could not be listed: %s (%s entries in %.1fs)",
+                len(failed_folders),
+                scanned_folders,
+                named,
+                len(snapshot),
+                time.time() - started_at,
+            )
+        else:
+            self.logger.info(
+                "Remote metadata crawl complete: %s entries across %s folders in %.1fs",
+                len(snapshot),
+                scanned_folders,
+                time.time() - started_at,
+            )
         return snapshot
 
-    def _apply_remote_snapshot(self, snapshot, crawl_started_at=None):
+    def _apply_remote_snapshot(self, snapshot, crawl_started_at=None, crawl=None):
+        """Apply a snapshot from _crawl_remote_snapshot() to the local cache.
+
+        *crawl* is the summary that crawl filled in. Remote deletions are
+        applied only if it says the crawl was complete (or is not given).
+
+        Returns what changed: counts of entries added, changed, removed and
+        detached (kept without their remote identity) and conflicts, plus
+        "samples", the names of up to three of them.
+        """
         remote_ids = set(snapshot.keys())
+        applied = {"added": 0, "changed": 0, "removed": 0, "detached": 0, "conflicts": 0, "samples": []}
+
+        def count(kind, path):
+            applied[kind] += 1
+            if len(applied["samples"]) < 3:
+                applied["samples"].append(os.path.basename(path))
 
         for meta in snapshot.values():
             existing = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
             if existing and existing["dirty"] and self._entry_conflicts(existing, meta):
                 self._resolve_conflict(existing)
+                applied["conflicts"] += 1
                 existing = None
 
             if existing is None:
                 path_entry = self.state.get_entry(meta["path"])
                 if path_entry and path_entry["dirty"]:
                     self._resolve_conflict(path_entry)
+                    applied["conflicts"] += 1
                 self._materialize_remote_entry(meta)
+                count("added", meta["path"])
                 continue
 
             if existing["dirty"]:
                 continue
 
-            self._refresh_clean_entry(existing, meta)
+            if self._refresh_clean_entry(existing, meta):
+                count("changed", meta["path"])
+
+        if crawl is not None and not crawl.get("complete", True):
+            # Anything under a folder that could not be listed is missing from
+            # the snapshot but may still exist remotely. Only a complete crawl
+            # can show that an entry was deleted.
+            self.logger.warning(
+                "Remote crawl incomplete (%s of %s folders could not be listed); "
+                "skipping remote deletions until a complete crawl",
+                crawl.get("folders_failed"),
+                crawl.get("folders"),
+            )
+            return applied
 
         for entry in self.state.list_entries():
             remote_id = entry["remote_drivewsid"]
             if not remote_id or remote_id in remote_ids:
                 continue
+            if is_desktop_trash_path(entry["path"]):
+                continue
             if entry["dirty"]:
-                self.logger.warning("Remote deleted dirty path %s; keeping local copy for upload", entry["path"])
+                if entry["tombstone"]:
+                    # Deleted here too, so there is nothing to upload. Clearing
+                    # its remote identity would turn it into a new item instead.
+                    self.logger.info("Deleted both locally and remotely: %s", entry["path"])
+                    self.state.remove_entry(entry["path"])
+                    continue
+                self.logger.warning(
+                    "Remote deleted dirty path %s; keeping local copy for upload",
+                    entry["path"],
+                    extra={"icloud_event": "remote-detach", "icloud_fields": {"path": entry["path"]}},
+                )
                 self.state.clear_remote_identity(entry["path"])
+                applied["detached"] += 1
                 continue
             synced_at = entry.get("last_synced_at")
             if (
@@ -1068,9 +1793,28 @@ class ICloudSyncEngine:
                     entry["path"],
                 )
                 continue
-            self.logger.info("Removing clean path deleted remotely: %s", entry["path"])
+            if self._is_directory_type(entry["type"]) and self.state.has_unsynced_descendants(entry["path"]):
+                # Removing the folder would delete those changes with it. Keep
+                # it without its remote identity, so the upload pass creates it
+                # again. This loop handles the entries inside it one by one.
+                self.logger.warning(
+                    "Remote deleted folder %s, which contains local changes that have not been uploaded; "
+                    "keeping it so they can be uploaded",
+                    entry["path"],
+                    extra={"icloud_event": "remote-detach", "icloud_fields": {"path": entry["path"]}},
+                )
+                self.state.clear_remote_identity(entry["path"])
+                applied["detached"] += 1
+                continue
+            self.logger.info(
+                "Removing clean path deleted remotely: %s",
+                entry["path"],
+                extra={"icloud_event": "remote-remove", "icloud_fields": {"path": entry["path"]}},
+            )
             self.mirror.remove_tree(entry["path"])
             self.state.remove_subtree(entry["path"])
+            count("removed", entry["path"])
+        return applied
 
     def _materialize_remote_entry(self, meta):
         local_path = meta["path"]
@@ -1100,8 +1844,10 @@ class ICloudSyncEngine:
             self._schedule_download(local_path)
 
     def _refresh_clean_entry(self, entry, meta):
+        """Bring a clean entry up to date with *meta*; return True if it was renamed or changed."""
         oldpath = entry["path"]
         newpath = meta["path"]
+        renamed = oldpath != newpath
         if oldpath != newpath and self.mirror.exists(oldpath):
             self._log_sync("remote-rename", path=oldpath, target_path=newpath, entry_type=meta["type"])
             self.mirror.rename_path(oldpath, newpath)
@@ -1125,7 +1871,7 @@ class ICloudSyncEngine:
                     "synced_path": newpath,
                 }
             )
-            return
+            return renamed
 
         should_replace = (
             entry is None
@@ -1157,12 +1903,18 @@ class ICloudSyncEngine:
         )
         if not hydrated:
             self._schedule_download(newpath)
+        return renamed or should_replace
 
     def _resolve_conflict(self, entry):
         if self.conflict_mode != "copy":
             self.logger.warning("Unsupported conflict mode %s; falling back to copy", self.conflict_mode)
         conflict_path = self._conflict_path(entry["path"])
-        self.logger.warning("Conflict on %s; preserving local version as %s", entry["path"], conflict_path)
+        self.logger.warning(
+            "Conflict on %s; preserving local version as %s",
+            entry["path"],
+            conflict_path,
+            extra={"icloud_event": "conflict", "icloud_fields": {"path": entry["path"], "target_path": conflict_path}},
+        )
         if self.mirror.exists(entry["path"]):
             self.mirror.rename_path(entry["path"], conflict_path)
         self.state.detach_subtree_as_conflict(entry["path"], conflict_path)
@@ -1234,22 +1986,91 @@ class ICloudSyncEngine:
     def _retry_delay_for_attempt(self, attempt):
         return min(300, 5 * (2 ** max(0, attempt - 1)))
 
-    def _is_auth_error(self, exc):
-        if isinstance(
-            exc,
-            (
-                PyiCloud2FARequiredException,
-                PyiCloud2SARequiredException,
-                PyiCloudAuthRequiredException,
-                PyiCloudFailedLoginException,
-            ),
-        ):
-            return True
-        return False
+    def _note_api_error(self, exc, op, path=None):
+        """Classify a failed iCloud request and record session-wide problems.
+
+        Returns the classify_icloud_error() category. Never raises: it runs in
+        except blocks on the sync threads and on FUSE threads.
+        """
+        try:
+            category = classify_icloud_error(exc)
+            icloud_status.note_error(op, path, category, exc)
+            where = op if path is None else "%s %s" % (op, path)
+            if category in ("auth", "terms"):
+                with self.api_state_lock:
+                    newly_expired = self.auth_expired_since is None
+                    if newly_expired:
+                        self.auth_expired_since = time.time()
+                        self.auth_expired_since_mono = time.monotonic()
+                if newly_expired:
+                    if category == "terms":
+                        advice = SIGN_IN_ADVICE["terms_required"]
+                    else:
+                        advice = "Run './icloudctl reauth'."
+                    self.logger.warning(
+                        "iCloud session expired (%s during %s): downloads and uploads are paused "
+                        "until it is valid again. %s",
+                        _error_summary(exc),
+                        where,
+                        advice,
+                    )
+            elif category == "environment":
+                summary = _error_summary(exc)
+                with self.api_state_lock:
+                    newly_broken = self.environment_error is None
+                    if newly_broken:
+                        self.environment_error = summary
+                if newly_broken:
+                    self.logger.warning(
+                        "iCloud requests are failing because this program's files changed while it "
+                        "was running (%s during %s). Restart the service with './icloudctl restart'; "
+                        "if the checkout was moved, run './icloudctl init' from its new location first.",
+                        summary,
+                        where,
+                    )
+            return category
+        except Exception:
+            return "other"
+
+    def _note_api_ok(self, started_mono):
+        """Record a successful iCloud request that started at *started_mono*.
+
+        Only a request that started after the session was marked expired clears
+        the mark; one that was already in flight proves nothing. FUSE threads
+        call this while holding a path lock, so warmup resumes on its own thread.
+        """
+        with self.api_state_lock:
+            self.last_api_ok_at = time.time()
+            expired_mono = self.auth_expired_since_mono
+            if expired_mono is None or started_mono <= expired_mono:
+                return
+            self.auth_expired_since = None
+            self.auth_expired_since_mono = None
+        self.logger.info("iCloud session is valid again")
+        if self.warmup_mode == "background" and not self.stop_event.is_set():
+            try:
+                threading.Thread(
+                    target=self._schedule_all_unhydrated,
+                    name="icloud-warmup-resume",
+                    daemon=True,
+                ).start()
+            except Exception as exc:
+                # Don't turn the request that just succeeded into a failure.
+                self.logger.error("Could not resume background cache warmup: %s", exc)
 
     def _download_job(self, path):
         retry_delay = None
+        paused = False
         try:
+            if self.auth_expired_since is not None:
+                # Not counted as an attempt. The path is scheduled again by the
+                # warmup resume in _note_api_ok(), by the next refresh, or at
+                # the next start. With auto_sync off no refresh runs on a timer,
+                # so only an open that downloads a file or 'icloudctl sync' can
+                # show that the session works again.
+                paused = True
+                self._log_sync("download-paused", level=logging.DEBUG, path=path)
+                return
             self.ensure_local_file(path)
             with self.downloads_lock:
                 self.download_retry_attempts.pop(path, None)
@@ -1265,10 +2086,11 @@ class ICloudSyncEngine:
                     total,
                 )
         except Exception as exc:
-            if self._is_auth_error(exc):
-                self.logger.error(
-                    "Warmup download blocked by expired iCloud authentication for %s: %s. "
-                    "Run './icloudctl auth' and then './icloudctl restart'.",
+            if self._note_api_error(exc, "download", path) in ("auth", "terms"):
+                # _note_api_error() already logged the one warning for this expiry.
+                paused = True
+                self.logger.debug(
+                    "Warmup download blocked by expired iCloud authentication for %s: %s",
                     path,
                     exc,
                 )
@@ -1292,27 +2114,129 @@ class ICloudSyncEngine:
                 self.download_retry_timers.pop(path, None)
             if retry_delay is not None:
                 self._schedule_download_with_delay(path, retry_delay)
+            elif paused and self.auth_expired_since is None:
+                # The session came back while this job was stopping. Warmup's
+                # resume may have skipped the path as still scheduled.
+                self._schedule_download(path)
 
     def _upload_loop(self):
         while not self.stop_event.wait(self.upload_interval_seconds):
             try:
-                self.sync_dirty_entries()
+                with self.upload_lock:
+                    self.sync_dirty_entries()
             except Exception as exc:
+                self._note_api_error(exc, "upload")
                 self.logger.error("Upload loop failed: %s", exc)
 
     def request_remote_refresh(self):
         self._log_sync("refresh-requested")
         self.refresh_now_event.set()
 
-    def _run_remote_refresh(self, reason):
+    def _run_remote_refresh(self, reason, crawl=None):
+        """Crawl iCloud and apply what changed.
+
+        Returns False if that failed, was stopped or could not list every
+        folder. If *crawl* is a dict, it is filled with the crawl's summary
+        (see _crawl_remote_snapshot()).
+        """
+        if not self.crawl_lock.acquire(blocking=False):
+            self._log_sync("refresh-waiting", reason=reason)
+            self.crawl_lock.acquire()
         try:
             self._log_sync("refresh-start", reason=reason)
             crawl_started_at = int(time.time())
-            snapshot = self._crawl_remote_snapshot()
-            self._apply_remote_snapshot(snapshot, crawl_started_at=crawl_started_at)
-            self._log_sync("refresh-complete", reason=reason)
+            crawl = {} if crawl is None else crawl
+            with self._tracking_crawl(reason, crawl) as tracked:
+                snapshot = self._crawl_remote_snapshot(result=crawl)
+                tracked["applied"] = self._apply_remote_snapshot(
+                    snapshot, crawl_started_at=crawl_started_at, crawl=crawl
+                )
+            self._log_sync(
+                "refresh-complete",
+                reason=reason,
+                complete=crawl.get("complete"),
+                folders_failed=crawl.get("folders_failed"),
+            )
+            # An incomplete crawl applied what it found but skipped deletions.
+            return crawl.get("complete", True)
+        except CrawlAborted as exc:
+            self.logger.info("Remote refresh stopped (%s): %s", reason, exc)
+            return False
         except Exception as exc:
+            self._note_api_error(exc, "refresh")
             self.logger.error("Remote refresh failed (%s): %s", reason, exc)
+            return False
+        finally:
+            self.crawl_lock.release()
+
+    def run_manual_sync(self):
+        """Upload pending local changes, then check iCloud for changes.
+
+        This is "Sync Now" (SIGUSR1, sent by 'icloudctl sync' and
+        'icloudctl refresh'), and it runs whatever auto_sync is set to. An
+        upload pass or crawl already in progress is waited for, not
+        overlapped. Returns the result for the sync_done marker.
+        """
+        self._log_sync("sync-start")
+        error = None
+        was_expired = self.auth_expired_since is not None
+        uploads_remaining = self._manual_upload_pass()
+        if isinstance(uploads_remaining, str):
+            error, uploads_remaining = uploads_remaining, self._count_pending_uploads()
+        crawl = {}
+        # Also False when some folders could not be listed: what is in them
+        # was not checked.
+        refresh_ok = self._run_remote_refresh("manual", crawl=crawl)
+        if was_expired and self.auth_expired_since is None and uploads_remaining and error is None:
+            # The upload pass was paused by the expired session, and this
+            # refresh found it valid again: upload now rather than report a
+            # failure that a second Sync Now would not have.
+            uploads_remaining = self._manual_upload_pass()
+            if isinstance(uploads_remaining, str):
+                error, uploads_remaining = uploads_remaining, self._count_pending_uploads()
+        folders_failed = crawl.get("folders_failed") or 0
+        ok = refresh_ok and uploads_remaining == 0 and error is None
+        advice = None
+        if not ok and self.auth_expired_since is not None:
+            error = error or "iCloud session expired"
+            advice = SIGN_IN_ADVICE["reauth_required"]
+        self._log_sync(
+            "sync-complete",
+            level=logging.INFO if ok else logging.WARNING,
+            ok=ok,
+            refresh_ok=refresh_ok,
+            uploads_remaining=uploads_remaining,
+            folders_failed=folders_failed,
+            error=error,
+        )
+        result = {
+            "ok": ok,
+            "refresh_ok": refresh_ok,
+            "uploads_remaining": uploads_remaining,
+            "folders_failed": folders_failed,
+            "error": error,
+        }
+        if advice:
+            result["advice"] = advice
+        return result
+
+    def _manual_upload_pass(self):
+        """Run one upload pass; return the pending count, or an error string."""
+        with self.upload_lock:
+            try:
+                self.sync_dirty_entries()
+            except Exception as exc:
+                self._note_api_error(exc, "upload")
+                self.logger.error("Uploading local changes failed: %s", exc)
+                return "uploading local changes failed: %s" % short_error(exc)
+            return self._count_pending_uploads()
+
+    def _count_pending_uploads(self):
+        """Count the dirty entries that the uploader would try to sync."""
+        return sum(
+            1 for entry in self.state.list_dirty_entries()
+            if self._entry_allowed_to_sync(entry, warn=False)
+        )
 
     def _refresh_loop(self):
         immediate = self.has_persistent_cache()
@@ -1327,11 +2251,16 @@ class ICloudSyncEngine:
             self._run_remote_refresh("manual" if manual else "scheduled")
 
     def sync_dirty_entries(self):
+        self.last_upload_scan_at = time.time()
         dirty_entries = [
             entry for entry in self.state.list_dirty_entries()
             if self._entry_allowed_to_sync(entry)
         ]
         if not dirty_entries:
+            return
+
+        if self.auth_expired_since is not None:
+            self._log_sync("dirty-scan-paused", level=logging.DEBUG, dirty_count=len(dirty_entries))
             return
 
         self._log_sync("dirty-scan", dirty_count=len(dirty_entries))
@@ -1346,26 +2275,41 @@ class ICloudSyncEngine:
             key=lambda entry: (entry["type"] != "folder", entry["path"].count("/"), entry["path"]),
         )
 
+        # Checked again before each entry: once one request finds the session
+        # expired, the rest of the pass would fail the same way.
         for entry in tombstones:
-            self._sync_tombstone(entry)
+            if self.auth_expired_since is not None:
+                self._log_sync("dirty-scan-paused", level=logging.DEBUG, path=entry["path"])
+                return
+            with self._transfer("delete", entry["path"], cause="sync"):
+                self._sync_tombstone(entry)
 
         for entry in regular:
+            if self.auth_expired_since is not None:
+                self._log_sync("dirty-scan-paused", level=logging.DEBUG, path=entry["path"])
+                return
             fresh = self.state.get_entry(entry["path"])
             if fresh is None or fresh["tombstone"] or not fresh["dirty"]:
                 continue
             if fresh["type"] == "folder":
-                self._sync_directory(fresh)
+                with self._transfer("folder", fresh["path"], cause="sync"):
+                    self._sync_directory(fresh)
             else:
-                self._sync_file(fresh)
+                with self._transfer("upload", fresh["path"], fresh.get("size"), cause="sync"):
+                    self._sync_file(fresh)
 
     def _sync_tombstone(self, entry):
         self._log_sync("delete-start", path=entry["path"], remote=bool(entry["remote_drivewsid"]))
         if entry["remote_drivewsid"]:
             try:
                 node = self._node_from_entry(entry)
-                node.delete()
+                # Move to iCloud Drive's "Recently Deleted" (recoverable for
+                # ~30 days, like deleting on a Mac or iCloud.com) rather than
+                # deleting permanently.
+                node.move_to_trash()
             except Exception as exc:
-                self.logger.error("Failed deleting remote path %s: %s", entry["path"], exc)
+                self._note_api_error(exc, "delete", entry["path"])
+                self.logger.error("Failed moving remote path %s to iCloud trash: %s", entry["path"], exc)
                 return
         self.state.remove_subtree(entry["path"])
         self._log_sync("delete-complete", path=entry["path"])
@@ -1373,6 +2317,7 @@ class ICloudSyncEngine:
     def _sync_directory(self, entry):
         parent_node = self._ensure_remote_parent(entry["path"])
         if parent_node is None:
+            self._note_upload_blocked(entry["path"])
             return
 
         try:
@@ -1394,11 +2339,13 @@ class ICloudSyncEngine:
             self.state.mark_synced_subtree(entry["path"])
             self._log_sync("directory-sync-complete", path=entry["path"])
         except Exception as exc:
+            self._note_api_error(exc, "folder", entry["path"])
             self.logger.error("Failed syncing directory %s: %s", entry["path"], exc)
 
     def _sync_file(self, entry):
         parent_node = self._ensure_remote_parent(entry["path"])
         if parent_node is None:
+            self._note_upload_blocked(entry["path"])
             return
 
         try:
@@ -1425,17 +2372,31 @@ class ICloudSyncEngine:
                 except Exception:
                     pass
 
+            upload_started = time.monotonic()
             with open(self.mirror.local_path(entry["path"]), "rb") as handle:
                 parent_node.upload(
                     NamedFileStream(handle, os.path.basename(entry["path"]))
                 )
+            self._note_api_ok(upload_started)
 
             meta = self._refresh_child_meta(os.path.dirname(entry["path"]) or "/", os.path.basename(entry["path"]))
             checksum = self.mirror.file_sha256(entry["path"])
             self.state.mark_clean(entry["path"], meta, checksum)
             self._log_sync("file-sync-complete", path=entry["path"], size=meta.get("size"))
         except Exception as exc:
+            self._note_api_error(exc, "upload", entry["path"])
             self.logger.error("Failed syncing file %s: %s", entry["path"], exc)
+
+    def _note_upload_blocked(self, path):
+        """Log, at most every UPLOAD_BLOCKED_LOG_SECONDS per path, an upload skipped for a missing parent."""
+        now = time.monotonic()
+        last = self.upload_blocked_logged.get(path)
+        if last is not None and now - last < self.UPLOAD_BLOCKED_LOG_SECONDS:
+            return
+        if len(self.upload_blocked_logged) > 10000:
+            self.upload_blocked_logged.clear()
+        self.upload_blocked_logged[path] = now
+        self._log_sync("upload-blocked", level=logging.WARNING, path=path, reason="parent-missing")
 
     def _sync_move_or_rename(self, entry):
         synced_path = entry["synced_path"]
@@ -1461,7 +2422,7 @@ class ICloudSyncEngine:
             node.rename(new_name)
         self._log_sync("move-complete", path=synced_path, target_path=entry["path"])
 
-    def _entry_allowed_to_sync(self, entry):
+    def _entry_allowed_to_sync(self, entry, warn=True):
         paths = [entry["path"]]
         synced_path = entry.get("synced_path")
         if synced_path and synced_path != entry["path"]:
@@ -1469,6 +2430,8 @@ class ICloudSyncEngine:
 
         if all(self._path_allowed(path) for path in paths):
             return True
+        if not warn:
+            return False
 
         self._log_sync(
             "dirty-skip-disallowed",
@@ -1579,6 +2542,29 @@ class ICloudSyncEngine:
 
 
 class ICloudFS(Fuse):
+    # The startup network wait sleeps and reads the clock through these, so
+    # tests can replace them.
+    def _sleep(self, seconds):
+        # Ends early when a stop is requested: the control thread, not this
+        # one, receives the stop signal.
+        self.stopping.wait(seconds)
+    _monotonic = staticmethod(time.monotonic)
+    # Why the last init_icloud() failed: {"reason", "exc_type", "at"}.
+    auth_failure = None
+    # The config file main() read; the advice for a rejected password names it.
+    config_path = None
+    # Read by the status publisher (icloud_status.py), which main() starts
+    # unless status_file is false.
+    status_publisher = None
+    control_thread = None
+    mounted_at = None
+    network_wait_attempt = None
+    manual_sync_running = False
+    # When a write, truncate or utime last changed a file (time.time()). Set
+    # on every call, which is too often for one status event each; the status
+    # publisher reads it.
+    local_change_at = None
+
     def __init__(self, *args, **kw):
         super(ICloudFS, self).__init__(*args, **kw)
         self.logger = logging.getLogger("icloud")
@@ -1589,17 +2575,175 @@ class ICloudFS(Fuse):
         self.mirror = None
         self.state = None
         self.sync_engine = None
+        # Set once init_local_cache() has returned or raised.
+        self.startup_done = threading.Event()
+        # "Sync Now" requests, served one at a time by the icloud-manual thread.
+        self.sync_requested = threading.Event()
+        self.stopping = threading.Event()
+        self.sync_marker_path = SYNC_MARKER_PATH
 
     def _log_file_op(self, op, path=None, level=logging.INFO, **fields):
         payload = {}
         if path is not None:
             payload["path"] = path
         payload.update(fields)
+        if op in icloud_status.UNQUEUED_FILE_OPS:
+            # Refused ones carry a reason; local-only ones log at DEBUG.
+            if level >= logging.INFO and "reason" not in fields:
+                self.local_change_at = time.time()
+        else:
+            icloud_status.note("file-op:" + op, payload, level)
         details = " ".join(f"{key}={value!r}" for key, value in payload.items() if value is not None)
         if details:
             self.logger.log(level, "file-op %s %s", op, details)
             return
         self.logger.log(level, "file-op %s", op)
+
+    # -- Local-only desktop trash (/.Trash, /.Trash-<uid>) -------------------
+    #
+    # File managers trash files by renaming them into these directories. They
+    # are served purely from the local mirror: nothing in them is tracked or
+    # uploaded. Renaming a synced file *into* trash deletes it from iCloud
+    # Drive (moved to iCloud's Recently Deleted); renaming *out of* trash
+    # (restore) uploads it again as a new file.
+
+    def _local_only_errno(self, operation, path, func):
+        try:
+            result = func()
+            self._log_file_op(operation, path, level=logging.DEBUG, local_only=True)
+            return 0 if result is None else result
+        except OSError as exc:
+            return -(exc.errno or errno.EIO)
+        except Exception as exc:
+            self.logger.error("Error in local-only %s for %s: %s", operation, path, exc)
+            return -errno.EIO
+
+    def _move_into_local_trash(self, oldpath, newpath):
+        if not self._is_authenticated():
+            return -errno.EACCES
+        if not self._mutation_allowed("unlink", oldpath):
+            return -errno.EACCES
+        entry = self.state.get_entry(oldpath)
+        if not entry:
+            return -errno.ENOENT
+
+        subtree = self.state._fetch_subtree(normalize_icloud_path(oldpath))
+        # The local trash must hold real bytes so a restore never uploads an
+        # empty placeholder. Download anything that is still remote-only.
+        for item in subtree:
+            if (
+                item["type"] == "file"
+                and not item["tombstone"]
+                and not item["hydrated"]
+                and not item["dirty"]
+                and item["remote_drivewsid"]
+            ):
+                try:
+                    self.sync_engine.ensure_local_file(item["path"])
+                except Exception as exc:
+                    self.logger.error("Failed downloading %s before trashing: %s", item["path"], exc)
+                    return -errno.EIO
+
+        root_remote_path = entry.get("synced_path") or entry["path"]
+        tombstones = []
+        if entry["remote_drivewsid"]:
+            tombstones.append(entry)
+        for item in subtree[1:]:
+            # Children normally go to iCloud's trash with their parent folder.
+            # A child moved in from elsewhere whose move has not synced yet
+            # still lives at its old remote location, so trash it separately.
+            item_remote_path = item.get("synced_path") or item["path"]
+            inside_root = item_remote_path == root_remote_path or item_remote_path.startswith(
+                root_remote_path.rstrip("/") + "/"
+            )
+            if item["remote_drivewsid"] and not inside_root:
+                tombstones.append(item)
+
+        try:
+            if self.mirror.exists(newpath):
+                self.mirror.remove_tree(newpath)
+            self.mirror.rename_path(oldpath, newpath)
+            self.state.remove_subtree(normalize_icloud_path(oldpath))
+            for item in tombstones:
+                self.state.upsert_entry({**item, "tombstone": True, "dirty": True})
+                self.state.queue_op("delete", item["path"])
+            self._log_file_op("trash", oldpath, target_path=newpath, remote_deletes=len(tombstones))
+            return 0
+        except Exception as exc:
+            self.logger.error("Error moving %s to local trash %s: %s", oldpath, newpath, exc)
+            return -errno.EIO
+
+    def _restore_from_local_trash(self, oldpath, newpath):
+        if not self._is_authenticated():
+            return -errno.EACCES
+        if not self._mutation_allowed("create", newpath):
+            return -errno.EACCES
+        if not self.mirror.exists(oldpath):
+            return -errno.ENOENT
+        try:
+            if self.mirror.exists(newpath):
+                self.mirror.remove_tree(newpath)
+                existing = self.state.get_entry(newpath)
+                if existing:
+                    if existing["remote_drivewsid"]:
+                        self.state.mark_tombstone(newpath)
+                    else:
+                        self.state.remove_subtree(newpath)
+            self.mirror.rename_path(oldpath, newpath)
+
+            restored = []
+            root_local = self.mirror.local_path(newpath)
+            if os.path.isdir(root_local):
+                for dirpath, dirnames, filenames in os.walk(root_local):
+                    dirnames.sort()
+                    rel = os.path.relpath(dirpath, root_local)
+                    icloud_dir = newpath if rel == "." else normalize_icloud_path(newpath + "/" + rel)
+                    restored.append((icloud_dir, "folder"))
+                    for name in sorted(filenames):
+                        restored.append((normalize_icloud_path(icloud_dir + "/" + name), "file"))
+            else:
+                restored.append((normalize_icloud_path(newpath), "file"))
+
+            for path, entry_type in restored:
+                stats = self.mirror.stat_local(path)
+                existing = self.state.get_entry(path)
+                if existing and existing["tombstone"] and existing["type"] == entry_type:
+                    # Restored before the remote delete synced (undo): cancel
+                    # the delete and treat the restored bytes as an update to
+                    # the same iCloud item.
+                    self.state.upsert_entry(
+                        {
+                            **existing,
+                            "tombstone": False,
+                            "dirty": True,
+                            "hydrated": True,
+                            "size": 0 if entry_type == "folder" else stats.st_size,
+                            "mtime": int(stats.st_mtime),
+                            "local_sha256": None if entry_type == "folder" else self.mirror.file_sha256(path),
+                        }
+                    )
+                    self.state.queue_op("update", path)
+                    continue
+                self.state.upsert_entry(
+                    {
+                        "path": path,
+                        "type": entry_type,
+                        "parent_path": os.path.dirname(path) or "/",
+                        "size": 0 if entry_type == "folder" else stats.st_size,
+                        "mtime": int(stats.st_mtime),
+                        "hydrated": True,
+                        "dirty": True,
+                        "tombstone": False,
+                        "local_sha256": None if entry_type == "folder" else self.mirror.file_sha256(path),
+                        "synced_path": None,
+                    }
+                )
+                self.state.queue_op("mkdir" if entry_type == "folder" else "create", path)
+            self._log_file_op("restore", oldpath, target_path=newpath, entries=len(restored))
+            return 0
+        except Exception as exc:
+            self.logger.error("Error restoring %s from local trash to %s: %s", oldpath, newpath, exc)
+            return -errno.EIO
 
     def _mutation_allowed(self, operation, *paths):
         if self.sync_engine is None:
@@ -1621,9 +2765,35 @@ class ICloudFS(Fuse):
         )
         return False
 
+    def _note_api_error(self, exc, op, path):
+        """Let the sync engine, if there is one, track session-wide iCloud failures."""
+        if self.sync_engine is not None:
+            self.sync_engine._note_api_error(exc, op, path)
+
     def shutdown(self):
+        self.set_status_phase("stopping")
+        self.stopping.set()
+        self.sync_requested.set()  # wakes the icloud-manual thread so it exits
         if self.sync_engine is not None:
             self.sync_engine.shutdown()
+        if self.status_publisher is not None:
+            # The last write says phase=stopped. A stop signal exits the
+            # process right after this, so it is not left to main().
+            self.status_publisher.stop(final=True)
+
+    def set_status_phase(self, phase, detail=None):
+        """Tell the status publisher, if there is one, which phase the driver is in."""
+        if self.status_publisher is not None:
+            self.status_publisher.set_phase(phase, detail)
+
+    def fsinit(self):
+        # libfuse calls this once the folder is mounted.
+        self.mounted_at = time.time()
+        self.set_status_phase("running")
+
+    def fsdestroy(self):
+        # libfuse calls this when the folder is unmounted.
+        self.mounted_at = None
 
     def request_remote_refresh(self):
         if self.sync_engine is None:
@@ -1631,14 +2801,64 @@ class ICloudFS(Fuse):
             return
         self.sync_engine.request_remote_refresh()
 
+    def request_sync(self):
+        """Ask for a "Sync Now" run. Called on the signal thread; never blocks."""
+        self.logger.info("sync sync-requested")
+        self.sync_requested.set()
+
+    def start_manual_sync_worker(self):
+        thread = threading.Thread(target=self._manual_sync_loop, name="icloud-manual", daemon=True)
+        thread.start()
+        return thread
+
+    def _manual_sync_loop(self):
+        while not self.stopping.is_set():
+            self.sync_requested.wait()
+            # Requests made during startup run once startup has finished.
+            self.startup_done.wait()
+            if self.stopping.is_set():
+                break
+            # Cleared before the run starts, so any number of requests made
+            # while it runs add up to exactly one more run.
+            self.sync_requested.clear()
+            self._run_manual_sync()
+
+    def _run_manual_sync(self):
+        started_at = time.time()
+        started_monotonic = time.monotonic()
+        engine = self.sync_engine
+        self.manual_sync_running = True
+        if engine is None:
+            self.logger.warning("Sync requested, but not signed in to iCloud; nothing to sync")
+            result = {
+                "ok": False,
+                "refresh_ok": False,
+                "uploads_remaining": 0,
+                "error": "not signed in",
+                "advice": self._sign_in_advice(),
+            }
+        else:
+            try:
+                result = engine.run_manual_sync()
+            except Exception as exc:
+                self.logger.exception("Manual sync failed")
+                result = {"ok": False, "refresh_ok": False, "uploads_remaining": 0, "error": short_error(exc)}
+        self.manual_sync_running = False
+        try:
+            write_sync_marker(self.sync_marker_path, result, started_at, started_monotonic)
+        except OSError as exc:
+            self.logger.error("Could not write sync result to %s: %s", self.sync_marker_path, exc)
+
     def init_icloud(self, username, password, cache_dir, cookie_dir=None, require_session=True):
         """Initialise iCloud API connection.
 
         If *require_session* is False (the default when called from the systemd
-        service path), an auth failure sets self.api = None and logs a clear
-        error rather than crashing the process.  The FUSE layer will return
-        EACCES for all operations until a session is restored via
-        './icloudctl auth' followed by './icloudctl restart'.
+        service path), errors reaching iCloud are retried for up to
+        STARTUP_NETWORK_WAIT_SECONDS. If signing in still fails, self.api is
+        set to None, self.auth_failure records why, and the log says what to do,
+        rather than crashing the process.  The FUSE layer will return EACCES
+        for writes until the service restarts with a session, for example
+        after './icloudctl reauth'.
         """
         self.username = username
         self.password = password
@@ -1647,7 +2867,7 @@ class ICloudFS(Fuse):
         if cookie_dir:
             os.makedirs(cookie_dir, exist_ok=True)
 
-        try:
+        def sign_in():
             # Resolve Apple account partition (fixes 421 redirect for non-default shards)
             import requests as _req
             _r = _req.post("https://setup.icloud.com/setup/ws/1/validate", json={}, timeout=10)
@@ -1661,6 +2881,12 @@ class ICloudFS(Fuse):
                     f"https://p{_partition}-setup.icloud.com/setup/ws/1"
                 )
             self.api.authenticate()
+
+        try:
+            if require_session:
+                sign_in()  # Interactive runs fail fast.
+            else:
+                self._retry_while_offline(sign_in)
             if self.api.requires_2fa:
                 if sys.stdin.isatty():
                     print("Two-factor authentication required.")
@@ -1670,9 +2896,9 @@ class ICloudFS(Fuse):
                     if result and not self.api.is_trusted_session:
                         self.api.trust_session()
                 else:
-                    raise RuntimeError(
+                    raise ReauthRequired(
                         "2FA required, but no interactive terminal is available. "
-                        "Run './icloudctl auth' first to establish a trusted session."
+                        "Run './icloudctl reauth' to establish a trusted session."
                     )
 
             if self.api.requires_2sa:
@@ -1689,26 +2915,72 @@ class ICloudFS(Fuse):
                     if not self.api.validate_verification_code(device, code):
                         raise RuntimeError("Failed to verify 2SA code")
                 else:
-                    raise RuntimeError(
+                    raise ReauthRequired(
                         "2SA required, but no interactive terminal is available. "
-                        "Run './icloudctl auth' first to establish a trusted session."
+                        "Run './icloudctl reauth' to establish a trusted session."
                     )
 
             if self.api.requires_2fa or self.api.requires_2sa:
-                raise RuntimeError("Additional authentication still required after code verification.")
+                raise ReauthRequired("Additional authentication still required after code verification.")
 
         except Exception as exc:
-            self.logger.error("Failed to connect to iCloud: %s", exc)
+            detail = str(exc)
+            cause = exc.__cause__
+            if cause is not None and str(cause) not in detail:
+                # pyicloud raises "Invalid email/password combination." from any
+                # failed sign-in request, server errors included; show which.
+                detail = "%s (%s)" % (detail, _error_summary(cause))
+            self.logger.error("Failed to connect to iCloud: %s", detail)
+            self.auth_failure = {
+                "reason": _sign_in_failure_reason(exc),
+                "exc_type": type(exc).__name__,
+                "at": time.time(),
+            }
             if require_session:
                 raise
             # Non-fatal path: park in unauthenticated state.  The FUSE layer
             # will return EACCES for all operations; the service stays up and
             # won't trigger Apple's lockout by crash-looping.
-            self.logger.error(
-                "Service starting in UNAUTHENTICATED mode.  "
-                "Run './icloudctl auth' then './icloudctl restart' to restore access."
-            )
+            self.logger.error("Service starting in UNAUTHENTICATED mode. %s", self._sign_in_advice())
             self.api = None
+
+    def _sign_in_advice(self):
+        """Return what to do about the missing iCloud session, for log messages."""
+        reason = (self.auth_failure or {}).get("reason")
+        advice = SIGN_IN_ADVICE.get(reason, SIGN_IN_ADVICE["unknown"])
+        return advice.format(config_path=self.config_path or "the config file")
+
+    def _retry_while_offline(self, func):
+        """Call *func*, retrying while iCloud can't be reached.
+
+        Only errors that classify_icloud_error() calls "network" are retried,
+        after 5, 10, 20 and 40 seconds and then at most every 60, until
+        STARTUP_NETWORK_WAIT_SECONDS have passed since the first attempt.
+        Anything else is raised at once: retrying a rejected sign-in could trip
+        Apple's account lockout.
+        """
+        started = self._monotonic()
+        attempt = 1
+        try:
+            while True:
+                try:
+                    return func()
+                except Exception as exc:
+                    remaining = STARTUP_NETWORK_WAIT_SECONDS - (self._monotonic() - started)
+                    if remaining <= 0 or classify_icloud_error(exc) != "network":
+                        raise
+                    delay = min(60, 5 * 2 ** (attempt - 1), math.ceil(remaining))
+                    self.logger.warning(
+                        "Can't reach iCloud yet (attempt %s): %s; retrying in %ss", attempt, exc, delay
+                    )
+                    # Shown in the status file until signing in succeeds or gives up.
+                    self.network_wait_attempt = attempt
+                    self._sleep(delay)
+                    if self.stopping.is_set():
+                        raise
+                attempt += 1
+        finally:
+            self.network_wait_attempt = None
 
     def _is_authenticated(self):
         """Return True if a live iCloud session is available."""
@@ -1729,6 +3001,8 @@ class ICloudFS(Fuse):
         sync_paths=None,
         exclude_paths=None,
         auto_sync=True,
+        revalidate_on_open=False,
+        revalidate_ttl_seconds=30,
     ):
         self.mirror = LocalMirror(cache_dir)
         state_path = os.path.join(cache_dir, "state.sqlite3")
@@ -1752,7 +3026,13 @@ class ICloudFS(Fuse):
             sync_paths=sync_paths,
             exclude_paths=exclude_paths,
             auto_sync=auto_sync,
+            revalidate_on_open=revalidate_on_open,
+            revalidate_ttl_seconds=revalidate_ttl_seconds,
         )
+        # shutdown() sets stopping before it looks for an engine to stop, so a
+        # stop request is either seen here or stops this engine.
+        if self.stopping.is_set():
+            return
         self.sync_engine.start()
 
     def getattr(self, path):
@@ -1784,7 +3064,7 @@ class ICloudFS(Fuse):
                 attrs.st_ctime = entry["mtime"]
             return attrs
 
-        if entry and not entry["tombstone"]:
+        if entry and not entry["tombstone"] and not is_desktop_trash_path(path):
             is_directory = self._is_directory_type(entry["type"])
             attrs.st_mode = (stat.S_IFDIR | 0o755) if is_directory else (stat.S_IFREG | 0o644)
             attrs.st_nlink = 2 if is_directory else 1
@@ -1809,6 +3089,14 @@ class ICloudFS(Fuse):
 
     def open(self, path, flags):
         self._log_file_op("open", path, level=logging.DEBUG, flags=flags)
+        if is_desktop_trash_path(path):
+            if not self.mirror.exists(path):
+                if not flags & os.O_CREAT:
+                    return -errno.ENOENT
+                return self._local_only_errno("create", path, lambda: self.mirror.create_file(path))
+            if flags & os.O_TRUNC:
+                return self._local_only_errno("truncate", path, lambda: self.mirror.truncate(path, 0))
+            return 0
         if flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC):
             if not self._is_authenticated() or not self._mutation_allowed("open", path):
                 return -errno.EACCES
@@ -1818,23 +3106,39 @@ class ICloudFS(Fuse):
             return -errno.ENOENT
 
         entry = self.state.get_entry(path)
+        if (
+            entry
+            and entry["type"] == "file"
+            and entry["hydrated"]
+            and not entry["dirty"]
+            and not (flags & os.O_TRUNC)
+            and self.sync_engine is not None
+            and self._is_authenticated()
+        ):
+            # Opt-in (revalidate_on_open): pull a newer remote version, if any,
+            # before serving the cached copy. Fails open to the cached copy.
+            self.sync_engine.revalidate_file(path)
+            return 0
         if entry and entry["type"] == "file" and not entry["hydrated"] and not entry["dirty"]:
             if not self._is_authenticated() or self.sync_engine is None:
                 # No session: serve what we have locally; remote files return EIO
                 if not self.mirror.exists(path):
                     self.logger.warning(
-                        "Cannot hydrate %s: no iCloud session. Run './icloudctl auth' then restart.", path
+                        "Cannot hydrate %s: no iCloud session. %s", path, self._sign_in_advice()
                     )
                     return -errno.EIO
                 return 0
             try:
                 self.sync_engine.ensure_local_file(path)
             except Exception as exc:
+                self._note_api_error(exc, "open", path)
                 self.logger.error("Failed hydrating on open for %s: %s", path, exc)
                 return -errno.EIO
         return 0
 
     def create(self, path, mode, flags=None):
+        if is_desktop_trash_path(path):
+            return self._local_only_errno("create", path, lambda: self.mirror.create_file(path))
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("create", path):
@@ -1863,6 +3167,11 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def read(self, path, size, offset):
+        if is_desktop_trash_path(path):
+            try:
+                return self.mirror.read(path, size, offset)
+            except OSError as exc:
+                return -(exc.errno or errno.EIO)
         entry = self.state.get_entry(path)
         if not entry or entry["type"] != "file" or entry["tombstone"]:
             return -errno.ENOENT
@@ -1872,17 +3181,23 @@ class ICloudFS(Fuse):
                 if self.sync_engine is None:
                     # No session — cannot hydrate; if placeholder exists it has no data
                     self.logger.warning(
-                        "Cannot hydrate %s: no iCloud session. Run './icloudctl auth' then restart.", path
+                        "Cannot hydrate %s: no iCloud session. %s", path, self._sign_in_advice()
                     )
                     return -errno.EIO
                 self.sync_engine.ensure_local_file(path)
             self._log_file_op("read", path, level=logging.DEBUG, size=size, offset=offset)
             return self.mirror.read(path, size, offset)
         except Exception as exc:
+            self._note_api_error(exc, "read", path)
             self.logger.error("Error reading %s: %s", path, exc)
             return -errno.EIO
 
     def write(self, path, buf, offset):
+        if is_desktop_trash_path(path):
+            try:
+                return self.mirror.write(path, buf, offset)
+            except OSError as exc:
+                return -(exc.errno or errno.EIO)
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("write", path):
@@ -1892,6 +3207,7 @@ class ICloudFS(Fuse):
             try:
                 self.sync_engine.ensure_local_file(path)
             except Exception as exc:
+                self._note_api_error(exc, "write", path)
                 self.logger.error("Failed hydrating before write %s: %s", path, exc)
                 return -errno.EIO
 
@@ -1930,6 +3246,11 @@ class ICloudFS(Fuse):
         return 0
 
     def mkdir(self, path, mode):
+        if is_desktop_trash_path(path):
+            def make():
+                self.mirror.ensure_dir(path)
+                os.chmod(self.mirror.local_path(path), mode & 0o7777)
+            return self._local_only_errno("mkdir", path, make)
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("mkdir", path):
@@ -1958,6 +3279,8 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def rmdir(self, path):
+        if is_desktop_trash_path(path):
+            return self._local_only_errno("rmdir", path, lambda: self.mirror.remove_dir(path))
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("rmdir", path):
@@ -1982,6 +3305,8 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def unlink(self, path):
+        if is_desktop_trash_path(path):
+            return self._local_only_errno("unlink", path, lambda: self.mirror.remove_file(path))
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("unlink", path):
@@ -2007,6 +3332,17 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def rename(self, oldpath, newpath):
+        old_local, new_local = is_desktop_trash_path(oldpath), is_desktop_trash_path(newpath)
+        if old_local and new_local:
+            def move():
+                if self.mirror.exists(newpath):
+                    self.mirror.remove_tree(newpath)
+                self.mirror.rename_path(oldpath, newpath)
+            return self._local_only_errno("rename", oldpath, move)
+        if new_local:
+            return self._move_into_local_trash(oldpath, newpath)
+        if old_local:
+            return self._restore_from_local_trash(oldpath, newpath)
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("rename", oldpath, newpath):
@@ -2048,6 +3384,8 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def truncate(self, path, length):
+        if is_desktop_trash_path(path):
+            return self._local_only_errno("truncate", path, lambda: self.mirror.truncate(path, length))
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("truncate", path):
@@ -2057,6 +3395,7 @@ class ICloudFS(Fuse):
             try:
                 self.sync_engine.ensure_local_file(path)
             except Exception as exc:
+                self._note_api_error(exc, "truncate", path)
                 self.logger.error("Failed hydrating before truncate %s: %s", path, exc)
                 return -errno.EIO
 
@@ -2094,6 +3433,11 @@ class ICloudFS(Fuse):
         return self.create(path, mode)
 
     def utime(self, path, times):
+        if is_desktop_trash_path(path):
+            if not self.mirror.exists(path):
+                return -errno.ENOENT
+            atime, mtime = times if times else (time.time(), time.time())
+            return self._local_only_errno("utime", path, lambda: self.mirror.set_mtime(path, int(mtime)))
         if not self._is_authenticated():
             return -errno.EACCES
         if not self._mutation_allowed("utime", path):
@@ -2114,6 +3458,12 @@ class ICloudFS(Fuse):
 
     def chmod(self, path, mode):
         """Accept Unix mode updates that iCloud Drive cannot persist."""
+        if is_desktop_trash_path(path):
+            if not self.mirror.exists(path):
+                return -errno.ENOENT
+            return self._local_only_errno(
+                "chmod", path, lambda: os.chmod(self.mirror.local_path(path), mode & 0o7777)
+            )
         if self.state is None or self.state.get_entry(path) is None:
             return -errno.ENOENT
         self._log_file_op("chmod", path, mode=oct(mode), ignored=True)
@@ -2121,6 +3471,8 @@ class ICloudFS(Fuse):
 
     def chown(self, path, uid, gid):
         """Accept Unix ownership updates that iCloud Drive cannot persist."""
+        if is_desktop_trash_path(path):
+            return 0 if self.mirror.exists(path) else -errno.ENOENT
         if self.state is None or self.state.get_entry(path) is None:
             return -errno.ENOENT
         self._log_file_op("chown", path, uid=uid, gid=gid, ignored=True)
@@ -2152,6 +3504,195 @@ class ICloudFS(Fuse):
         attrs.st_ctime = int(stats.st_ctime)
 
 
+# Signals taken by the icloud-control thread. SIGUSR1 is "Sync Now" (sent by
+# 'icloudctl sync' and 'icloudctl refresh'); the others stop the driver.
+CONTROL_SIGNALS = (signal.SIGUSR1, signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# A stop waits this long for fusermount, and then for main() to return, before
+# exiting anyway. The generated unit allows TimeoutStopSec=10.
+UNMOUNT_TIMEOUT_SECONDS = 2
+EXIT_GRACE_SECONDS = 3
+
+
+def block_control_signals():
+    """Block CONTROL_SIGNALS in this thread and in every thread it starts later.
+
+    CPython runs signal.signal() handlers only on the main thread, between
+    bytecodes. While the drive is mounted the main thread sits in libfuse's C
+    loop, so such handlers would not run until after unmount. Blocked signals
+    stay pending until the icloud-control thread takes them with sigwait().
+
+    A control signal that is ignored when the driver starts (SIGHUP under
+    nohup, for example) stays ignored and is not blocked. Returns the signals
+    that were blocked, for the icloud-control thread to wait for.
+    """
+    signals = tuple(signum for signum in CONTROL_SIGNALS if signal.getsignal(signum) != signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    return signals
+
+
+def log_stray_signal(signum, frame):
+    """Python-level handler that main() installs for the control signals it blocks.
+
+    It only runs if one of them is delivered some other way than through the
+    icloud-control thread. Logging is better than the default action, which
+    kills the process for SIGUSR1 and SIGTERM.
+    """
+    logging.getLogger("icloud").warning(
+        "Signal %s reached a Python handler instead of the control thread; ignoring it",
+        signum,
+    )
+
+
+def ensure_foreground(fs, logger):
+    """Keep the driver in the foreground even without -f.
+
+    Without -f (or -d), libfuse forks into the background inside fs.main().
+    fork() keeps only the calling thread, so the sync threads started during
+    startup and the icloud-control thread would be gone, and the blocked
+    control signals would never be taken: the drive could not sync, stop or
+    "Sync Now". The status publisher (status.json) is such a thread too; it
+    starts after this. The generated service and icloudctl always pass -f.
+    """
+    if fs.fuse_args.modifiers.get("foreground") or "debug" in fs.fuse_args.optlist:
+        return False
+    fs.fuse_args.setmod("foreground")
+    logger.info("Running in the foreground; background mode would drop the sync and signal threads")
+    return True
+
+
+def lazy_unmount(mountpoint, logger, timeout=UNMOUNT_TIMEOUT_SECONDS):
+    """Run 'fusermount -uz <mountpoint>' so that libfuse's loop can return.
+
+    Harmless when the mount is already gone. The child must not inherit the
+    blocked CONTROL_SIGNALS, and preexec_fn is unsafe in a threaded process,
+    so this uses posix_spawnp() with an empty signal mask.
+    """
+    if not mountpoint:
+        return
+    to_devnull = [(os.POSIX_SPAWN_OPEN, fd, os.devnull, os.O_RDWR, 0) for fd in (0, 1, 2)]
+    try:
+        pid = os.posix_spawnp(
+            "fusermount",
+            ["fusermount", "-uz", mountpoint],
+            os.environ,
+            file_actions=to_devnull,
+            setsigmask=(),
+        )
+    except OSError as exc:
+        logger.warning("Could not run fusermount to unmount %s: %s", mountpoint, exc)
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                return
+        except ChildProcessError:
+            return
+        time.sleep(0.05)
+    logger.warning("fusermount -uz %s did not finish within %ss", mountpoint, timeout)
+
+
+def exit_now(status):
+    """Flush and close the log handlers, then end the process at once.
+
+    os._exit() runs no atexit handlers and does not wait for other threads, so
+    a non-daemon executor worker stuck in a request cannot keep the process
+    alive (issue #22).
+    """
+    try:
+        logging.shutdown()
+    finally:
+        os._exit(status)
+
+
+def arm_exit_guard(status, delay=None, exit_func=None):
+    """Exit with *status* after *delay* seconds unless the process is gone by then.
+
+    Interpreter exit joins every non-daemon thread, and a ThreadPoolExecutor
+    worker stuck in an iCloud request would hold it up forever (issue #22).
+    *delay* defaults to EXIT_GRACE_SECONDS.
+    """
+    delay = EXIT_GRACE_SECONDS if delay is None else delay
+    exit_func = exit_func or exit_now
+
+    def guard():
+        time.sleep(delay)
+        logging.getLogger("icloud").warning(
+            "Still running %ss after shutdown (a request may be stuck); exiting", delay
+        )
+        exit_func(status)
+
+    thread = threading.Thread(target=guard, name="icloud-exit-guard", daemon=True)
+    thread.start()
+    return thread
+
+
+class SignalController:
+    """Handles CONTROL_SIGNALS on the icloud-control thread.
+
+    SIGUSR1 requests a "Sync Now" run and returns at once. SIGTERM, SIGINT and
+    SIGHUP stop the driver within a few seconds, even when something holds the
+    mount busy or a worker thread is stuck in a request.
+    """
+
+    def __init__(self, fs, logger, signals=CONTROL_SIGNALS, exit_func=None):
+        self.fs = fs
+        self.logger = logger
+        # The signals to wait for, as returned by block_control_signals().
+        self.signals = tuple(signals)
+        self.exit_func = exit_func or exit_now
+        # Set by main() once fs.main() has returned and shutdown has run.
+        self.main_finished = threading.Event()
+
+    def start(self):
+        thread = threading.Thread(target=self.run, name="icloud-control", daemon=True)
+        thread.start()
+        return thread
+
+    def run(self, wait=signal.sigwait):
+        while True:
+            signum = wait(self.signals)
+            try:
+                self.dispatch(signum)
+            except Exception:
+                self.logger.exception("Handling signal %s failed", signum)
+
+    def dispatch(self, signum):
+        if signum == signal.SIGUSR1:
+            self.fs.request_sync()
+        else:
+            self.shutdown_and_exit(signum)
+
+    def shutdown_and_exit(self, signum):
+        # int(): signal.sigwait() returns a Signals member, which formats as
+        # "Signals.SIGTERM" before Python 3.11; this line is grepped for.
+        self.logger.info("Received signal %s, shutting down background sync", int(signum))
+        try:
+            self.fs.shutdown()
+        except Exception:
+            self.logger.exception("Stopping background sync failed")
+        try:
+            # Ends libfuse's loop unless something holds the mount busy.
+            # Harmless when the unit's ExecStop has already unmounted.
+            lazy_unmount(self.fs.fuse_args.mountpoint, self.logger)
+            if not self.main_finished.wait(EXIT_GRACE_SECONDS):
+                if self.fs.startup_done.is_set():
+                    self.logger.info(
+                        "Filesystem loop still running %ss after unmount (mount busy?); exiting anyway",
+                        EXIT_GRACE_SECONDS,
+                    )
+                else:
+                    # Still signing in or crawling; nothing has been mounted.
+                    self.logger.info(
+                        "Startup still running %ss after the stop request; exiting anyway",
+                        EXIT_GRACE_SECONDS,
+                    )
+        except Exception:
+            self.logger.exception("Unmounting failed; exiting anyway")
+        finally:
+            self.exit_func(0)
+
+
 def parse_config(config_path):
     try:
         with open(config_path, "r", encoding="utf-8") as handle:
@@ -2163,6 +3704,11 @@ def parse_config(config_path):
 
 
 def main():
+    # First, before anything can start a thread: every later thread, libfuse's
+    # workers included, inherits this mask, so the control signals only ever
+    # reach the icloud-control thread (see block_control_signals()).
+    control_signals = block_control_signals()
+
     usage = """
 iCloud Linux: Mount iCloud Drive as a FUSE filesystem
 
@@ -2179,6 +3725,7 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     fs.parser.add_option("-v", "--debug", dest="debug", action="store_true", help="Enable debug logging")
     fs.parse(errex=1)
     args = fs.cmdline[0]
+    fs.config_path = args.config
 
     log_level = logging.DEBUG if args.debug else logging.INFO
     log_path = os.environ.get("ICLOUD_LOG_PATH", os.path.expanduser("~/.local/state/icloud-linux/icloud.log"))
@@ -2209,6 +3756,10 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     sync_paths = config.get("sync_paths", None)      # list of iCloud paths to hydrate, None=all
     exclude_paths = config.get("exclude_paths", None) # deny-list applied before sync_paths
     auto_sync = bool(config.get("auto_sync", True))   # False = manual sync only via icloudctl sync
+    revalidate_on_open = bool(config.get("revalidate_on_open", False))
+    revalidate_ttl_seconds = int(config.get("revalidate_ttl_seconds", 30))
+    # status.json for 'icloudctl status' and the menu bar icon (icloud_status.py).
+    status_file = config_flag(config, "status_file", True, logger)
 
     # When running under systemd (no TTY) we never want a failed auth to crash
     # the process — that would trigger Restart=on-failure and hammer Apple's
@@ -2216,68 +3767,67 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     # interactive invocations (e.g. debugging from a terminal with -f).
     interactive = sys.stdin.isatty()
 
-    # Register signal handlers BEFORE init_local_cache() so they are live
-    # during the reconcile pass (~75s).  Without this, SIGUSR1 arriving during
-    # reconcile uses Python's default handler which kills the process.
+    ensure_foreground(fs, logger)
     atexit.register(fs.shutdown)
 
-    def handle_shutdown(signum, frame):
-        logger.info("Received signal %s, shutting down background sync", signum)
-        fs.shutdown()
-        raise SystemExit(0)
+    # The control signals are handled on the icloud-control thread, which
+    # starts before the long startup steps (reconcile, first crawl). The
+    # log-only Python handlers stay installed so that a signal delivered some
+    # other way never falls back to its default action.
+    for signum in control_signals:
+        signal.signal(signum, log_stray_signal)
+    controller = SignalController(fs, logger, control_signals)
+    fs.control_thread = controller.start()
+    fs.start_manual_sync_worker()
+    if status_file:
+        # Started with the control signals blocked, like every other thread.
+        fs.status_publisher = icloud_status.start_publisher(
+            fs,
+            path=icloud_status.status_path(),
+            apple_id=username,
+            config={
+                "auto_sync": auto_sync,
+                "warmup_mode": warmup_mode,
+                "refresh_interval_s": remote_refresh_interval_seconds,
+                "upload_interval_s": upload_interval_seconds,
+            },
+            paths={"config": os.path.abspath(args.config), "log": os.path.abspath(log_path)},
+            mountpoint=os.path.abspath(fs.fuse_args.mountpoint) if fs.fuse_args.mountpoint else None,
+        )
 
-    # SIGUSR1 — on-demand sync/refresh trigger (used by 'icloudctl sync' and 'icloudctl refresh').
-    # Queues a one-shot remote crawl in a background thread so the signal
-    # handler returns immediately and FUSE keeps serving requests.
-    # If sync_engine is not ready yet (still reconciling), queues it to run
-    # once the engine is available.
-    def handle_sigusr1(signum, frame):
-        def _one_shot():
-            # Wait up to 120s for the sync engine to be ready after startup
-            deadline = time.time() + 120
-            while fs.sync_engine is None and time.time() < deadline:
-                time.sleep(1)
-            if fs.sync_engine is None:
-                logger.warning("SIGUSR1: sync engine not available (unauthenticated or startup failed)")
-                return
-            logger.info("SIGUSR1: starting on-demand remote metadata crawl")
-            try:
-                fs.sync_engine.initial_scan()
-                logger.info("SIGUSR1: on-demand remote metadata crawl complete")
-            except Exception as exc:
-                logger.error("SIGUSR1: on-demand remote metadata crawl failed: %s", exc)
-            finally:
-                # Write completion marker so icloudctl sync can detect done.
-                state_dir = os.path.expanduser("~/.local/state/icloud-linux")
-                os.makedirs(state_dir, exist_ok=True)
-                marker = os.path.join(state_dir, "sync_done")
-                with open(marker, "w") as fh:
-                    fh.write(str(time.time()))
-
-        threading.Thread(target=_one_shot, name="icloud-on-demand-sync", daemon=True).start()
-
-    signal.signal(signal.SIGTERM, handle_shutdown)
-    signal.signal(signal.SIGINT, handle_shutdown)
-    if hasattr(signal, "SIGUSR1"):
-        signal.signal(signal.SIGUSR1, handle_sigusr1)
-
-    fs.init_icloud(username, password, cache_dir, cookie_dir, require_session=interactive)
-    fs.init_local_cache(
-        cache_dir,
-        warmup_mode,
-        conflict_mode,
-        upload_interval_seconds,
-        remote_refresh_interval_seconds,
-        warmup_workers,
-        sync_paths=sync_paths,
-        exclude_paths=exclude_paths,
-        auto_sync=auto_sync,
-    )
-
+    exit_status = 1
     try:
-        fs.main()
+        try:
+            fs.set_status_phase("signing_in")
+            fs.init_icloud(username, password, cache_dir, cookie_dir, require_session=interactive)
+            fs.set_status_phase("preparing")
+            fs.init_local_cache(
+                cache_dir,
+                warmup_mode,
+                conflict_mode,
+                upload_interval_seconds,
+                remote_refresh_interval_seconds,
+                warmup_workers,
+                sync_paths=sync_paths,
+                exclude_paths=exclude_paths,
+                auto_sync=auto_sync,
+                revalidate_on_open=revalidate_on_open,
+                revalidate_ttl_seconds=revalidate_ttl_seconds,
+            )
+        finally:
+            fs.startup_done.set()
+        if fs.stopping.is_set():
+            # Mounting now would only leave a dead mount behind when the stop
+            # request exits the process.
+            logger.info("Stop requested during startup; not mounting")
+        else:
+            fs.set_status_phase("mounting")
+            fs.main()
+        exit_status = 0
     finally:
         fs.shutdown()
+        arm_exit_guard(exit_status)
+        controller.main_finished.set()
 
 
 if __name__ == "__main__":

@@ -10,6 +10,12 @@ CONFIG_FILE="$CONFIG_DIR/config.yaml"
 ENV_FILE="$CONFIG_DIR/icloud.env"
 SERVICE_FILE="$SERVICE_DIR/icloud.service"
 MOUNT_DIR_DEFAULT="$HOME/iCloud"
+TRAY_UNIT="icloud-tray.service"
+TRAY_UNIT_FILE="$SERVICE_DIR/$TRAY_UNIT"
+TRAY_AUTOSTART_FILE="$HOME/.config/autostart/icloud-linux-tray.desktop"
+# What the status icon needs from the graphical session.
+TRAY_SESSION_VARS=(DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE)
+OS_RELEASE_FILE="${ICLOUD_OS_RELEASE_FILE:-/etc/os-release}"
 
 need_cmd() { command -v "$1" >/dev/null 2>&1 || { echo "Missing required command: $1"; exit 1; }; }
 
@@ -22,13 +28,48 @@ reject_control_chars() {
   fi
 }
 
+reject_credential_control_chars() {
+  local label="$1"
+  local value="$2"
+  reject_control_chars "$label" "$value"
+  # Tabs are fine inside a double-quoted YAML string; other control
+  # characters would leave config.yaml unparseable.
+  if [[ "${value//$'\t'/}" =~ [[:cntrl:]] ]]; then
+    echo "$label must not contain control characters"
+    exit 1
+  fi
+}
+
 systemd_quote_arg() {
   local value="$1"
   reject_control_chars "systemd argument" "$value"
   value=${value//\\/\\\\}
   value=${value//\"/\\\"}
   value=${value//%/%%}
+  value=${value//\$/\$\$}
   printf '"%s"' "$value"
+}
+
+# Where status.json and reauth.pid live: the same rule as runtime_dir() in
+# icloud_status.py. Always a directory named icloud-linux.
+status_runtime_dir() {
+  local uid
+  uid="$(id -u)"
+  if [[ "${XDG_RUNTIME_DIR:-}" == /* ]]; then
+    printf '%s/icloud-linux' "$XDG_RUNTIME_DIR"
+  elif [[ -d "/run/user/$uid" && -O "/run/user/$uid" ]]; then
+    printf '/run/user/%s/icloud-linux' "$uid"
+  else
+    printf '%s' "$STATE_DIR"
+  fi
+}
+
+status_file_path() {
+  if [[ -n "${ICLOUD_STATUS_PATH:-}" ]]; then
+    printf '%s' "$ICLOUD_STATUS_PATH"
+  else
+    printf '%s/status.json' "$(status_runtime_dir)"
+  fi
 }
 
 ensure_dirs() {
@@ -143,6 +184,13 @@ cmd_init() {
 
   write_env "$mount_dir"
   write_service "$mount_dir"
+  # Points an existing status icon unit at this checkout too (keeping
+  # --no-notifications if it was set).
+  if [[ -f "$TRAY_UNIT_FILE" ]]; then
+    local tray_quiet=0
+    tray_notifications_off && tray_quiet=1
+    write_tray_unit "$tray_quiet"
+  fi
   systemctl --user daemon-reload
   systemctl --user enable icloud.service >/dev/null
   echo "Initialized."
@@ -150,34 +198,73 @@ cmd_init() {
   echo "- Env:    $ENV_FILE"
   echo "- Mount:  $mount_dir"
   echo "Next: ./icloudctl auth"
+  if [[ "${QUICKSTART:-0}" -ne 1 ]]; then
+    tray_suggest
+  fi
+}
+
+yaml_quote() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  printf '"%s"' "$value"
+}
+
+# Rewrite only the top-level username: and password: entries of config.yaml and
+# append any that are missing. Indented lines under a rewritten key continue its
+# old value (a block scalar, a value on the next line or a wrapped long value)
+# and are dropped, with any blank lines between them; blank lines after the old
+# value are kept. The values reach awk through the environment, never through
+# the program text. The result replaces the file atomically, with mode 0600.
+set_config_credentials() {
+  local username_yaml password_yaml target tmp
+  username_yaml="$(yaml_quote "$1")"
+  password_yaml="$(yaml_quote "$2")"
+  # Follow a symlinked config.yaml so mv replaces its target, not the link.
+  target="$(readlink -f "$CONFIG_FILE")"
+  if ! tmp="$(umask 077 && mktemp "$target.XXXXXX")"; then
+    echo "Could not create a temporary file next to $CONFIG_FILE; it was left unchanged."
+    exit 1
+  fi
+  # Remove the temp file if the update fails or is interrupted. The path is
+  # expanded now because local variables may be gone when the EXIT trap runs.
+  trap "rm -f $(printf '%q' "$tmp")" EXIT
+  if ! ICLOUD_USERNAME_YAML="$username_yaml" ICLOUD_PASSWORD_YAML="$password_yaml" awk '
+    skip && /^[ \t]*$/ { blanks = blanks $0 "\n"; next }
+    skip && /^[ \t]/ { blanks = ""; next }
+    skip { printf "%s", blanks; blanks = ""; skip = 0 }
+    /^username[ \t]*:/ { print "username: " ENVIRON["ICLOUD_USERNAME_YAML"]; seen_username = 1; skip = 1; next }
+    /^password[ \t]*:/ { print "password: " ENVIRON["ICLOUD_PASSWORD_YAML"]; seen_password = 1; skip = 1; next }
+    { print }
+    END {
+      printf "%s", blanks
+      if (!seen_username) print "username: " ENVIRON["ICLOUD_USERNAME_YAML"]
+      if (!seen_password) print "password: " ENVIRON["ICLOUD_PASSWORD_YAML"]
+    }' "$target" > "$tmp" || [[ ! -s "$tmp" ]] || ! mv -f "$tmp" "$target"; then
+    echo "Could not update $CONFIG_FILE; it was left unchanged."
+    exit 1
+  fi
+  trap - EXIT
 }
 
 cmd_configure() {
   ensure_dirs
-  create_config_if_missing
-  local email="${1:-}"
+  local email="${1:-}" password
   if [[ -z "$email" ]]; then
     read -r -p "Apple ID email: " email
   fi
-  read -r -s -p "Apple ID password (input hidden): " password
+  reject_credential_control_chars "Apple ID" "$email"
+  IFS= read -r -s -p "Apple ID password (input hidden): " password
   echo
-  cat > "$CONFIG_FILE" <<EOF
-username: "$email"
-password: "$password"
-cache_dir: "$CACHE_DIR"
-warmup_mode: "background"
-conflict_mode: "copy"
-upload_interval_seconds: 30
-remote_refresh_interval_seconds: 300
-warmup_workers: 1
-cookie_dir: "$CONFIG_DIR/cookies"
-fuse_options:
-  allow_other: false
-  ro: false
-  nonempty: true
-EOF
-  chmod 600 "$CONFIG_FILE"
-  echo "Wrote $CONFIG_FILE"
+  reject_credential_control_chars "Apple ID password" "$password"
+  if [[ -f "$CONFIG_FILE" ]]; then
+    set_config_credentials "$email" "$password"
+    echo "Updated Apple ID and password in $CONFIG_FILE; other settings were kept."
+  else
+    create_config_if_missing >/dev/null
+    set_config_credentials "$email" "$password"
+    echo "Created $CONFIG_FILE from config.example.yaml with your Apple ID and password."
+  fi
 }
 
 cmd_auth() {
@@ -186,10 +273,97 @@ cmd_auth() {
   "$REPO_DIR/.venv/bin/python" "$REPO_DIR/auth.py" "$CONFIG_FILE" "$@"
 }
 
+# Runs from cmd_reauth's EXIT, HUP, INT and TERM traps, so it acts only once.
+reauth_restart_service() {
+  if [[ -n "${REAUTH_PID_FILE:-}" ]]; then
+    rm -f "$REAUTH_PID_FILE" 2>/dev/null || true
+    REAUTH_PID_FILE=""
+  fi
+  if [[ "${REAUTH_RESTART_PENDING:-0}" -ne 1 ]]; then
+    return 0
+  fi
+  REAUTH_RESTART_PENDING=0
+  if systemctl --user start icloud.service; then
+    echo "Started icloud.service again." || true
+    if [[ "${REAUTH_UNFINISHED:-0}" -eq 1 ]]; then
+      echo "Sign-in did not finish, so the service runs with the old session and may cause another 2FA prompt on your devices." || true
+      echo "Run './icloudctl reauth' again." || true
+    fi
+  else
+    echo "Could not start icloud.service; run './icloudctl start'." || true
+  fi
+}
+
+cmd_reauth() {
+  if [[ ! -x "$REPO_DIR/.venv/bin/python" || ! -f "$CONFIG_FILE" ]]; then
+    echo "Run ./icloudctl init first"
+    exit 1
+  fi
+  # The running service saves its session files after requests and could
+  # overwrite the new session, so it is stopped while you sign in.
+  # "activating" includes waiting to restart after a crash.
+  REAUTH_RESTART_PENDING=0
+  REAUTH_UNFINISHED=0
+  case "$(systemctl --user is-active icloud.service 2>/dev/null || true)" in
+    active|activating|reloading) REAUTH_RESTART_PENDING=1 ;;
+  esac
+  local was_running="$REAUTH_RESTART_PENDING"
+  trap reauth_restart_service EXIT
+  trap 'reauth_restart_service; exit 129' HUP
+  trap 'reauth_restart_service; exit 130' INT
+  trap 'reauth_restart_service; exit 143' TERM
+  # While this file names a running process, 'icloudctl status' and the menu
+  # bar icon say "Signing in". The traps above remove it.
+  local runtime_dir
+  runtime_dir="$(status_runtime_dir)"
+  REAUTH_PID_FILE="$runtime_dir/reauth.pid"
+  { mkdir -p "$runtime_dir" && chmod 700 "$runtime_dir" && echo "$$" > "$REAUTH_PID_FILE"; } 2>/dev/null || true
+  if [[ "$was_running" -eq 1 ]]; then
+    echo "Stopping icloud.service while you sign in..."
+    if ! systemctl --user stop icloud.service; then
+      echo "Could not stop icloud.service; not signing in."
+      exit 1
+    fi
+  else
+    # Also cancels an automatic restart that may be about to begin.
+    systemctl --user stop icloud.service >/dev/null 2>&1 || true
+  fi
+  local status=0
+  # Stays 1 if auth.py fails or is interrupted.
+  REAUTH_UNFINISHED=1
+  "$REPO_DIR/.venv/bin/python" "$REPO_DIR/auth.py" "$CONFIG_FILE" "$@" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    REAUTH_UNFINISHED=0
+  fi
+  if [[ "$was_running" -ne 1 ]]; then
+    echo "icloud.service is not running; start it with './icloudctl start'."
+  fi
+  exit "$status"
+}
+
 cmd_start() { cleanup_mountpoint "${1:-}"; systemctl --user start icloud.service; systemctl --user --no-pager status icloud.service; }
 cmd_stop() { systemctl --user stop icloud.service >/dev/null 2>&1 || true; cleanup_mountpoint "${1:-}"; systemctl --user --no-pager status icloud.service || true; }
 cmd_restart() { systemctl --user stop icloud.service >/dev/null 2>&1 || true; cleanup_mountpoint "${1:-}"; systemctl --user start icloud.service; systemctl --user --no-pager status icloud.service; }
-cmd_status() { systemctl --user --no-pager status icloud.service; }
+# The Python that runs icloud_status.py: the venv's if present, else python3.
+summary_python() {
+  if [[ -x "$REPO_DIR/.venv/bin/python" ]]; then
+    printf '%s' "$REPO_DIR/.venv/bin/python"
+  elif command -v python3 >/dev/null 2>&1; then
+    printf 'python3'
+  fi
+}
+
+# Prints the driver's own summary (from status.json, via icloud_status.py),
+# then systemctl's status, and exits with systemctl's exit code.
+cmd_status() {
+  local python_bin
+  python_bin="$(summary_python)"
+  if [[ -n "$python_bin" ]]; then
+    "$python_bin" -I "$REPO_DIR/icloud_status.py" --summary || true
+    echo
+  fi
+  systemctl --user --no-pager status icloud.service
+}
 cmd_logs() { journalctl --user -u icloud.service -f; }
 cmd_hydrate() {
   ensure_venv
@@ -206,8 +380,8 @@ cmd_refresh() {
     echo "icloud.service is not running. Start it with './icloudctl start' first."
     exit 1
   fi
-  systemctl --user kill --kill-whom=main --signal=SIGUSR1 icloud.service
-  echo "Requested remote metadata crawl. Watch progress with './icloudctl logs'."
+  systemctl --user kill --kill-who=main --signal=SIGUSR1 icloud.service
+  echo "Requested a sync: pending local changes upload first, then iCloud is checked for changes. Watch progress with './icloudctl logs'."
 }
 cmd_clear_cache() {
   local was_active=0
@@ -227,6 +401,7 @@ cmd_clear_cache() {
 
 cmd_uninstall() {
   local purge="${1:-}"
+  tray_disable >/dev/null
   systemctl --user stop icloud.service >/dev/null 2>&1 || true
   systemctl --user disable icloud.service >/dev/null 2>&1 || true
   rm -f "$SERVICE_FILE"
@@ -235,7 +410,10 @@ cmd_uninstall() {
 
   if [[ "$purge" == "--purge" ]]; then
     rm -f "$CONFIG_FILE" "$ENV_FILE"
-    rm -rf "$CONFIG_DIR/cookies" "$CACHE_DIR" "$STATE_DIR"
+    rm -rf "$CONFIG_DIR/cookies" "$CACHE_DIR" "$STATE_DIR" "$(status_runtime_dir)"
+    if [[ -n "${ICLOUD_STATUS_PATH:-}" ]]; then
+      rm -f "$ICLOUD_STATUS_PATH"
+    fi
     echo "Uninstalled and purged local config/cache/session data."
   else
     echo "Uninstalled service. Config/cookies/cache kept."
@@ -261,11 +439,402 @@ cmd_doctor() {
     echo "MISSING: $ENV_FILE"
   fi
   systemctl --user --no-pager status icloud.service >/dev/null 2>&1 && echo "OK: service exists" || echo "WARN: service not initialized"
+  doctor_status_file
+  doctor_tray
+}
+
+doctor_status_file() {
+  local status_file info owner mode mtime
+  status_file="$(status_file_path)"
+  if [[ ! -e "$status_file" ]]; then
+    echo "NOTE: no status file at $status_file (the service is not running, or status_file: false)"
+    return 0
+  fi
+  info="$(stat -L -c '%u %a %Y' "$status_file" 2>/dev/null || true)"
+  read -r owner mode mtime <<< "$info"
+  if [[ -L "$status_file" || ! -f "$status_file" || -z "${mtime:-}" ]]; then
+    echo "WARN: status file is not a regular file: $status_file"
+  elif [[ "$owner" != "$(id -u)" ]]; then
+    echo "WARN: status file belongs to another user (uid $owner): $status_file"
+  elif [[ "$mode" != "600" ]]; then
+    echo "WARN: status file has mode $mode, expected 600: $status_file"
+  else
+    echo "OK: status file (updated $(( $(date +%s) - mtime ))s ago, mode 600, yours): $status_file"
+  fi
+}
+
+doctor_tray() {
+  if tray_enabled; then
+    echo "OK: menu bar icon enabled ($TRAY_UNIT: $(tray_unit_state))"
+    local check
+    if check="$(tray_check_dependencies)"; then
+      echo "OK: status icon dependencies $check"
+    else
+      echo "WARN: status icon can't run: ${check//$'\n'/; }"
+    fi
+    tray_unit_matches || echo "WARN: $(tray_unit_problem)"
+    bus_name_has_owner org.kde.StatusNotifierWatcher \
+      && echo "OK: a panel can show the icon (org.kde.StatusNotifierWatcher)" \
+      || echo "WARN: no panel can show the icon yet; see ./icloudctl tray status"
+    if tray_notifications_off; then
+      echo "NOTE: status icon notifications are off (./icloudctl tray enable turns them on)"
+    else
+      bus_name_has_owner org.freedesktop.Notifications \
+        && echo "OK: notification server" || echo "NOTE: no notification server (org.freedesktop.Notifications)"
+    fi
+  else
+    echo "NOTE: menu bar icon is off (turn it on with ./icloudctl tray enable)"
+  fi
+  if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" && "${XDG_RUNTIME_DIR:-}" == /* \
+        && "$DBUS_SESSION_BUS_ADDRESS" != "unix:path=$XDG_RUNTIME_DIR/bus" ]]; then
+    echo "WARN: DBUS_SESSION_BUS_ADDRESS is not unix:path=$XDG_RUNTIME_DIR/bus; a separate session bus (dbus-launch) can't reach the status icon or systemd"
+  fi
+  if [[ -f "$CONFIG_FILE" ]] && grep -qE '^tray[[:space:]]*:' "$CONFIG_FILE"; then
+    echo "NOTE: config.yaml has a tray: setting, which nothing reads; use ./icloudctl tray enable or disable"
+  fi
+  if [[ -f "$SERVICE_FILE" ]] && ! grep -qF -- "$(systemd_quote_arg "$REPO_DIR/driver.py")" "$SERVICE_FILE"; then
+    echo "WARN: icloud.service runs driver.py from another checkout; run ./icloudctl init here"
+  fi
+}
+
+# -- Menu bar status icon (tray.py, run as icloud-tray.service) -----------------------
+#
+# Enabled means the autostart entry exists and isn't turned off; the desktop's
+# startup settings can turn it off, and it is the only thing that decides. At
+# login it restarts the static icloud-tray.service, which has no [Install]
+# section.
+
+# The Python that runs tray.py (it needs gi): $ICLOUD_TRAY_PYTHON, default
+# /usr/bin/python3 rather than whatever python3 comes first on PATH.
+tray_python() {
+  local python_bin="${ICLOUD_TRAY_PYTHON:-/usr/bin/python3}"
+  if [[ "$python_bin" != /* ]]; then
+    python_bin="$(command -v "$python_bin" 2>/dev/null || printf '%s' "$python_bin")"
+  fi
+  printf '%s' "$python_bin"
+}
+
+# The unit's ExecStart= line; with 1 as $1 the icon sends no notifications.
+tray_exec_line() {
+  printf 'ExecStart=%s -sEu %s' "$(systemd_quote_arg "$(tray_python)")" "$(systemd_quote_arg "$REPO_DIR/tray.py")"
+  if [[ "${1:-0}" -eq 1 ]]; then
+    printf ' --no-notifications'
+  fi
+}
+
+# Writes icloud-tray.service; pass 1 to turn notifications off.
+write_tray_unit() {
+  local exec_line
+  exec_line="$(tray_exec_line "${1:-0}")"
+  mkdir -p "$SERVICE_DIR"
+  cat > "$TRAY_UNIT_FILE" <<EOF
+[Unit]
+Description=iCloud Drive status icon
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+$exec_line
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=78
+EOF
+}
+
+write_tray_autostart() {
+  mkdir -p "$(dirname "$TRAY_AUTOSTART_FILE")"
+  cat > "$TRAY_AUTOSTART_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Name=iCloud Drive status icon
+Comment=Shows iCloud Drive sync status in the menu bar
+TryExec=systemctl
+Exec=sh -c "systemctl --user import-environment ${TRAY_SESSION_VARS[*]} 2>/dev/null; systemctl --user reset-failed $TRAY_UNIT 2>/dev/null; exec systemctl --user --no-block restart $TRAY_UNIT"
+X-GNOME-Autostart-enabled=true
+EOF
+}
+
+tray_enabled() {
+  [[ -f "$TRAY_AUTOSTART_FILE" ]] \
+    && ! grep -qiE '^Hidden[[:space:]]*=[[:space:]]*true' "$TRAY_AUTOSTART_FILE" \
+    && ! grep -qiE '^X-GNOME-Autostart-enabled[[:space:]]*=[[:space:]]*false' "$TRAY_AUTOSTART_FILE"
+}
+
+tray_unit_state() {
+  local state
+  state="$(systemctl --user is-active "$TRAY_UNIT" 2>/dev/null || true)"
+  printf '%s' "${state:-unknown}"
+}
+
+# True if the unit file runs tray.py from this checkout with the chosen Python.
+tray_unit_matches() {
+  [[ -f "$TRAY_UNIT_FILE" ]] \
+    && grep -qxF -e "$(tray_exec_line 0)" -e "$(tray_exec_line 1)" "$TRAY_UNIT_FILE"
+}
+
+# True if the unit was written by 'tray enable --no-notifications'.
+tray_notifications_off() {
+  [[ -f "$TRAY_UNIT_FILE" ]] && grep -qE '^ExecStart=.* --no-notifications$' "$TRAY_UNIT_FILE"
+}
+
+tray_unit_problem() {
+  if [[ ! -f "$TRAY_UNIT_FILE" ]]; then
+    printf '%s is missing; run ./icloudctl tray enable' "$TRAY_UNIT_FILE"
+  else
+    printf '%s runs another checkout or Python; run ./icloudctl tray enable' "$TRAY_UNIT"
+  fi
+}
+
+# Prints "(versions)" and succeeds, or prints what is missing and how to install it.
+tray_check_dependencies() {
+  local python_bin output
+  python_bin="$(tray_python)"
+  if [[ ! -x "$python_bin" ]]; then
+    printf 'MISSING: %s (set ICLOUD_TRAY_PYTHON to a Python 3 that has PyGObject)' "$python_bin"
+    return 1
+  fi
+  if output="$("$python_bin" -sE "$REPO_DIR/tray.py" --check 2>&1)"; then
+    printf '%s' "${output#OK }"
+    return 0
+  fi
+  printf '%s' "$output"
+  return 1
+}
+
+# 0 if a D-Bus name has an owner on the session bus, 1 if not, 2 if unknown.
+bus_name_has_owner() {
+  local reply
+  reply="$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+    NameHasOwner s "$1" 2>/dev/null)" || return 2
+  [[ "$reply" == "b true" ]]
+}
+
+os_release_value() {
+  [[ -r "$OS_RELEASE_FILE" ]] || return 0
+  sed -n "s/^$1=//p" "$OS_RELEASE_FILE" | head -n 1 | tr -d "\"'"
+}
+
+# How to get a panel that shows the icon; on GNOME that is the AppIndicator extension.
+tray_panel_hint() {
+  local distro uuid installed="" info
+  distro="$(os_release_value ID) $(os_release_value ID_LIKE)"
+  uuid="appindicatorsupport@rgcjonas.gmail.com"
+  [[ " $distro " == *" ubuntu "* ]] && uuid="ubuntu-appindicators@ubuntu.com"
+  if command -v gnome-extensions >/dev/null 2>&1; then
+    local candidate
+    for candidate in ubuntu-appindicators@ubuntu.com appindicatorsupport@rgcjonas.gmail.com; do
+      if info="$(gnome-extensions info "$candidate" 2>/dev/null)"; then
+        installed="$candidate"
+        break
+      fi
+    done
+  fi
+  echo "  GNOME needs the AppIndicator extension:"
+  if [[ -n "$installed" ]] && grep -qiE '^[[:space:]]*(State:[[:space:]]*(ACTIVE|ENABLED)|Enabled:[[:space:]]*Yes)' <<< "$info"; then
+    echo "    it is on but not running yet: log out and back in"
+  elif [[ -n "$installed" ]]; then
+    echo "    installed but off:  gnome-extensions enable $installed"
+  else
+    local install="sudo apt install gnome-shell-extension-appindicator"
+    case " $distro " in
+      *" fedora "*|*" rhel "*) install="sudo dnf install gnome-shell-extension-appindicator" ;;
+      *" arch "*) install="sudo pacman -S gnome-shell-extension-appindicator" ;;
+      *" suse "*|*" opensuse "*|*" opensuse-"*) install="sudo zypper install gnome-shell-extension-appindicator" ;;
+    esac
+    echo "    not installed:      $install,"
+    echo "                        log out and back in, then: gnome-extensions enable $uuid"
+  fi
+  echo "  Other desktops: see \"Menu bar icon\" in README.md."
+}
+
+# Pass 1 when notifications are off, so no notification hint is printed.
+tray_print_host_hints() {
+  local owner=0 quiet="${1:-0}"
+  bus_name_has_owner org.kde.StatusNotifierWatcher || owner=$?
+  if [[ "$owner" -eq 1 ]]; then
+    echo "No panel can show the icon yet (nothing owns org.kde.StatusNotifierWatcher);"
+    echo "it appears on its own once one does."
+    tray_panel_hint
+  fi
+  [[ "$quiet" -eq 1 ]] && return 0
+  owner=0
+  bus_name_has_owner org.freedesktop.Notifications || owner=$?
+  if [[ "$owner" -eq 1 ]]; then
+    echo "No notification server is running (nothing owns org.freedesktop.Notifications)."
+  fi
+}
+
+tray_local_graphical_session() {
+  [[ -n "${XDG_SESSION_ID:-}" && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || return 1
+  local info
+  info="$(loginctl show-session "$XDG_SESSION_ID" -p Type -p Remote 2>/dev/null)" || return 1
+  grep -qxE 'Type=(x11|wayland)' <<< "$info" && grep -qx 'Remote=no' <<< "$info"
+}
+
+tray_restart_unit() {
+  systemctl --user reset-failed "$TRAY_UNIT" >/dev/null 2>&1 || true
+  if systemctl --user restart "$TRAY_UNIT"; then
+    echo "The status icon is running."
+  else
+    echo "Could not start $TRAY_UNIT; see ./icloudctl tray logs"
+  fi
+}
+
+# Starts the icon now only where it can show up: if the user manager already
+# knows a display, or this shell is in a local graphical session (whose
+# display is then passed on). An ssh -X shell never hands its forwarded
+# display to the user manager.
+tray_show_now() {
+  if systemctl --user show-environment 2>/dev/null | grep -qE '^(DISPLAY|WAYLAND_DISPLAY)='; then
+    tray_restart_unit
+  elif tray_local_graphical_session; then
+    local names=() name
+    for name in "${TRAY_SESSION_VARS[@]}"; do
+      [[ -n "${!name:-}" ]] && names+=("$name")
+    done
+    systemctl --user import-environment "${names[@]}"
+    tray_restart_unit
+  else
+    echo "The icon will appear at your next graphical login."
+  fi
+}
+
+tray_enable() {
+  local quiet=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-notifications) quiet=1 ;;
+      *) echo "Unknown option for tray enable: $1"; exit 1 ;;
+    esac
+    shift
+  done
+  need_cmd systemctl
+  local check
+  if ! check="$(tray_check_dependencies)"; then
+    echo "The status icon can't run with $(tray_python):"
+    printf '%s\n' "$check" | sed 's/^/  /'
+    exit 1
+  fi
+  write_tray_unit "$quiet"
+  write_tray_autostart
+  systemctl --user daemon-reload
+  echo "Enabled the status icon; it starts at every login."
+  if [[ "$quiet" -eq 1 ]]; then
+    echo "Notifications are off; ./icloudctl tray enable turns them back on."
+  fi
+  tray_show_now
+  tray_print_host_hints "$quiet"
+}
+
+tray_disable() {
+  systemctl --user stop "$TRAY_UNIT" >/dev/null 2>&1 || true
+  rm -f "$TRAY_UNIT_FILE" "$TRAY_AUTOSTART_FILE"
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  systemctl --user reset-failed "$TRAY_UNIT" >/dev/null 2>&1 || true
+  echo "Disabled the status icon and removed its files."
+}
+
+# Exits 0 if enabled and running, 3 if disabled, 1 if enabled but something is wrong.
+tray_status() {
+  local problems=0 enabled=0 state check panel_line notify_line headline="" python_bin
+  tray_enabled && enabled=1
+  state="$(tray_unit_state)"
+  if [[ "$enabled" -eq 1 ]]; then
+    printf 'Status icon:   enabled (starts at login) \xc2\xb7 %s (%s)\n' \
+      "$([[ "$state" == active ]] && echo running || echo "$state")" "$TRAY_UNIT"
+    [[ "$state" == active ]] || problems=1
+    if ! tray_unit_matches; then
+      echo "               $(tray_unit_problem)"
+      problems=1
+    fi
+  else
+    printf 'Status icon:   disabled (./icloudctl tray enable turns it on) \xc2\xb7 %s\n' "$state"
+  fi
+  local owner=0
+  bus_name_has_owner org.kde.StatusNotifierWatcher || owner=$?
+  case "$owner" in
+    0) echo "Panel support: OK (org.kde.StatusNotifierWatcher)" ;;
+    1) echo "Panel support: NOT FOUND (nothing owns org.kde.StatusNotifierWatcher;"
+       echo "               on X11 a legacy system tray may still show the icon)"
+       tray_panel_hint
+       problems=1 ;;
+    *) echo "Panel support: unknown (couldn't ask the session bus)" ;;
+  esac
+  owner=0
+  bus_name_has_owner org.freedesktop.Notifications || owner=$?
+  if [[ "$enabled" -eq 1 ]] && tray_notifications_off; then
+    owner=off
+  fi
+  case "$owner" in
+    off) echo "Notifications: off (./icloudctl tray enable turns them on)" ;;
+    0) echo "Notifications: OK (org.freedesktop.Notifications)" ;;
+    1) echo "Notifications: NOT FOUND (nothing owns org.freedesktop.Notifications)" ;;
+    *) echo "Notifications: unknown (couldn't ask the session bus)" ;;
+  esac
+  if check="$(tray_check_dependencies)"; then
+    echo "Dependencies:  OK $check"
+  else
+    echo "Dependencies:  ${check//$'\n'/$'\n'               }"
+    problems=1
+  fi
+  python_bin="$(summary_python)"
+  if [[ -n "$python_bin" ]]; then
+    headline="$("$python_bin" -I "$REPO_DIR/icloud_status.py" --summary 2>/dev/null | head -n 1 || true)"
+  fi
+  echo "iCloud Drive:  ${headline#iCloud Drive: }"
+  if [[ "$enabled" -ne 1 ]]; then
+    return 3
+  fi
+  return "$problems"
+}
+
+# Runs the icon in this terminal (for debugging), with the unit stopped
+# meanwhile; starts the unit again afterwards if it was running. Keeps the
+# unit's --no-notifications.
+tray_run() {
+  local was_active=0 status=0
+  if tray_notifications_off && [[ " $* " != *" --no-notifications "* ]]; then
+    set -- "$@" --no-notifications
+  fi
+  systemctl --user is-active --quiet "$TRAY_UNIT" 2>/dev/null && was_active=1
+  systemctl --user stop "$TRAY_UNIT" >/dev/null 2>&1 || true
+  if [[ "$was_active" -eq 1 ]]; then
+    trap 'systemctl --user start "$TRAY_UNIT" >/dev/null 2>&1 || true' EXIT
+  fi
+  "$(tray_python)" -sEu "$REPO_DIR/tray.py" "$@" || status=$?
+  exit "$status"
+}
+
+# Offer the icon when a panel could show it and it isn't on yet.
+tray_suggest() {
+  if ! tray_enabled && bus_name_has_owner org.kde.StatusNotifierWatcher; then
+    echo "Show iCloud Drive status in the menu bar: ./icloudctl tray enable"
+  fi
+}
+
+cmd_tray() {
+  local sub="${1:-status}"
+  shift || true
+  case "$sub" in
+    enable) tray_enable "$@" ;;
+    disable) tray_disable ;;
+    status) local rc=0; tray_status || rc=$?; exit "$rc" ;;
+    logs) journalctl --user -u "$TRAY_UNIT" -f ;;
+    run) tray_run "$@" ;;
+    demo)
+      if [[ "${1:-}" == "--list" ]]; then
+        exec "$(tray_python)" -sE "$REPO_DIR/tray.py" --list-demos
+      fi
+      exec "$(tray_python)" -sEu "$REPO_DIR/tray.py" --demo "${1:-all}" ;;
+    *) echo "Unknown tray command: $sub"; usage; exit 1 ;;
+  esac
 }
 
 cmd_quickstart() {
   local mount_dir="${1:-$MOUNT_DIR_DEFAULT}"
-  cmd_init "$mount_dir"
+  QUICKSTART=1 cmd_init "$mount_dir"
   echo
   echo "Now configure credentials:"
   cmd_configure
@@ -275,6 +844,7 @@ cmd_quickstart() {
   echo
   echo "Starting service..."
   cmd_start
+  tray_suggest
 }
 
 usage() {
@@ -284,26 +854,39 @@ Usage: ./icloudctl <command> [args]
 Commands:
   quickstart [mount_dir]   One-command guided setup
   init [mount_dir]         Initialize venv/config/service files
-  configure [email]        Write config.yaml with credentials
+  configure [email]        Set the Apple ID and password in config.yaml
   auth [--force-sms] [--debug] [--accept-terms] [--trust-token TOKEN]
                            Run interactive 2FA bootstrap.
                            --force-sms bypasses push delivery (iOS 26 beta workaround)
                            --debug prints Apple's reported auth mode for diagnosis
                            --accept-terms accepts Apple's updated iCloud terms
+  reauth [auth options]    Sign in again with the service stopped: stops it,
+                           runs auth, then starts it again if it was running
   hydrate [--dry-run] [--verbose]
                            Block until all eligible files are downloaded locally.
                            Honors sync_paths and exclude_paths from config.
                            Use before copy tasks to ensure files are fully local.
   sync [--timeout SEC] [--quiet]
-                           Trigger an on-demand remote sync in the running driver
-                           (sends SIGUSR1, waits for completion).  Useful when
-                           auto_sync: false is set in config.yaml.
+                           Upload pending local changes, then check iCloud for
+                           changes, and wait for the result (sends SIGUSR1).
+                           Useful when auto_sync: false is set in config.yaml.
   clear-cache              Remove local mirror/state and rebuild on next start
   start|stop|restart       Service control
-  refresh                  Trigger a remote metadata crawl now
-  status                   Show service status
+  refresh                  Upload pending local changes, then check iCloud for
+                           changes; returns immediately without waiting
+  status                   Show a sync status summary and the service status
   logs                     Tail service logs
   doctor                   Check local setup health
+  tray enable|disable      Show iCloud Drive's status in the menu bar at every
+                           login (and now), or stop showing it
+  tray enable --no-notifications
+                           The same, without notifications about sign-in and
+                           service problems
+  tray status|logs         Check the menu bar icon; tail its logs
+  tray run [--demo NAME]   Run the icon in this terminal (the unit is stopped
+                           meanwhile)
+  tray demo [NAME|all|--list]
+                           Show demo states; no driver needed, clicks do nothing
   uninstall [--purge]      Remove service (optionally remove local data)
 EOF
 }
@@ -316,6 +899,7 @@ main() {
     init) cmd_init "$@" ;;
     configure) cmd_configure "$@" ;;
     auth) cmd_auth "$@" ;;
+    reauth) cmd_reauth "$@" ;;
     hydrate) cmd_hydrate "$@" ;;
     sync) cmd_sync "$@" ;;
     clear-cache) cmd_clear_cache ;;
@@ -326,6 +910,7 @@ main() {
     status) cmd_status ;;
     logs) cmd_logs ;;
     doctor) cmd_doctor ;;
+    tray) cmd_tray "$@" ;;
     uninstall) cmd_uninstall "$@" ;;
     ""|-h|--help|help) usage ;;
     *) echo "Unknown command: $cmd"; usage; exit 1 ;;

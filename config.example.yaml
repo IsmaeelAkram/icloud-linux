@@ -55,10 +55,32 @@ cookie_dir: "~/.config/icloud-linux/cookies"
 # true (default)  — background threads poll iCloud on upload_interval_seconds
 #                   and remote_refresh_interval_seconds schedules automatically.
 # false           — background threads are NOT started.  The driver mounts and
-#                   waits; run 'icloudctl sync' to pull the latest remote
-#                   changes on demand.  Good for low-churn libraries where
-#                   constant polling is wasteful.
+#                   waits; run 'icloudctl sync' to upload pending local
+#                   changes and then check iCloud for changes on demand.
+#                   Good for low-churn libraries where constant polling is
+#                   wasteful.
 auto_sync: true
+
+# Revalidate on open (opt-in).
+# false (default) — opening a file that is already cached serves the local copy;
+#                   remote edits arrive only via the periodic metadata crawl.
+# true            — opening a cached, unmodified file first lists its parent
+#                   folder in iCloud (one request). If the remote version changed,
+#                   the new version is downloaded before the open completes. On any
+#                   error or timeout the cached copy is served as before. Files with
+#                   unsynced local edits are never touched.
+revalidate_on_open: false
+# Skip re-checking the same file if it was checked within this many seconds
+# (keeps file managers and thumbnailers from hammering iCloud).
+revalidate_ttl_seconds: 30
+
+# Status file (default true).
+# The driver writes what it is doing to a private status.json (mode 600, in
+# $XDG_RUNTIME_DIR/icloud-linux/), which './icloudctl status' reads. It
+# contains iCloud file names, counts and one-line error summaries, never your
+# Apple ID, password or session cookies. Set to false to stop writing it.
+# The menu bar icon is turned on with ./icloudctl tray enable, not here.
+status_file: true
 
 # FUSE options
 fuse_options:
