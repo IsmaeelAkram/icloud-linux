@@ -160,7 +160,7 @@ What they do:
 - `stop`: stops the service and unmounts the folder
 - `restart`: restarts the service cleanly
 - `refresh`: asks the running service to upload pending local changes and then check iCloud for changes, and returns immediately
-- `status`: shows whether the service is running
+- `status`: shows what iCloud Drive is doing (up to date, syncing, sign-in needed, ...) and whether the service is running; see [Status file](#status-file)
 - `reauth`: signs in again (same options as `auth`) with the service stopped, then starts the service again if it was running
 - `logs`: tails the service logs
 - `doctor`: checks common setup issues
@@ -168,6 +168,34 @@ What they do:
 - `sync`: uploads pending local changes, then checks iCloud for changes, and waits for the result (sends SIGUSR1 to the running driver). If something failed it prints the reason (for example `not signed in`, or how many folders in iCloud could not be listed) and exits non-zero. Useful when `auto_sync: false` is set.
 - `clear-cache`: deletes the local mirror and sync database, then rebuilds them on next start
 - `uninstall`: removes the generated user service
+
+## Status File
+
+While it runs, the driver writes what it is doing to a small JSON file, `status.json`, about once a second (and at least every 5 seconds). `./icloudctl status` reads it and prints a summary before the usual service status:
+
+```
+iCloud Drive: Syncing 3 items
+  Signed in · last checked 4 min ago
+  ↑ Uploading budget.xlsx — Documents/Finance · 12 s
+  2 downloads waiting
+```
+
+Where it is (the first that applies):
+
+1. `$ICLOUD_STATUS_PATH`, if set
+2. `$XDG_RUNTIME_DIR/icloud-linux/status.json` (normally `/run/user/<uid>/...`, cleared at reboot)
+3. `~/.local/state/icloud-linux/status.json`
+
+The file is mode 600 in a directory with mode 700, and only the driver writes it. It contains iCloud file names (relative to iCloud Drive), counts, the driver's phase and one-line error summaries. It never contains your Apple ID, password, cookies or tokens. It is kept after the service stops, as the last known state; `./icloudctl uninstall --purge` removes it. To stop writing it, set `status_file: false` in `config.yaml`.
+
+Other programs (status bars, scripts) may read it. Use `icloud_status.py` from this repository: `read_snapshot()` checks the file (owner, mode, size) and fills in every field, and `derive_state()` combines it with systemd's view of `icloud.service` into one headline. Some details of the format (`schema_version` 1):
+
+- A snapshot is trusted only while the service runs, its `pid` is the service's main PID, and `heartbeat_mono` (`CLOCK_MONOTONIC` seconds) is at most 30 seconds old.
+- Times are Unix-epoch seconds, except `*_mono` fields. Paths start with `/` at the top of iCloud Drive.
+- `phase` is `starting`, `signing_in`, `preparing`, `mounting`, `running`, `stopping` or `stopped`.
+- `auth.state` is `unknown`, `ok`, `expired` or `signed_out`, with a `reason` such as `session_expired`, `reauth_required`, `terms_required` or `offline_at_startup`.
+- `transfers`, `activity` (newest first) and `problems` are capped lists; `transfers_total` and `problems_total` give the full counts. Per-file problems are left out while a sign-in, network, server or environment problem explains them.
+- New fields may be added without changing `schema_version`; ignore keys you don't know.
 
 ## What Happens After You Start It
 

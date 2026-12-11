@@ -74,6 +74,14 @@ revalidate_on_open: false
 # (keeps file managers and thumbnailers from hammering iCloud).
 revalidate_ttl_seconds: 30
 
+# Status file (default true).
+# The driver writes what it is doing to a private status.json (mode 600, in
+# $XDG_RUNTIME_DIR/icloud-linux/), which './icloudctl status' reads. It
+# contains iCloud file names, counts and one-line error summaries, never your
+# Apple ID, password or session cookies. Set to false to stop writing it.
+# The menu bar icon is turned on with ./icloudctl tray enable, not here.
+status_file: true
+
 # FUSE options
 fuse_options:
   allow_other: false  # Set to true to allow other users to access the mount
