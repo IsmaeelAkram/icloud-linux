@@ -109,14 +109,15 @@ So this project uses:
 If Apple expires your session, run:
 
 ```bash
-./icloudctl auth
-./icloudctl restart
+./icloudctl reauth
 ```
+
+`reauth` stops the service while you sign in, so the running service cannot overwrite the new session with its old one, and starts it again afterwards if it was running. It takes the same options as `auth`.
 
 If Apple reports that updated terms of service must be accepted, run:
 
 ```bash
-./icloudctl auth --accept-terms
+./icloudctl reauth --accept-terms
 ```
 
 ### iOS 26 Beta 2FA Workaround
@@ -133,12 +134,15 @@ Use `--debug` to see Apple's reported auth mode and diagnose delivery issues:
 ./icloudctl auth --debug
 ```
 
+Once the service is set up, pass these flags to `./icloudctl reauth` instead, for example `./icloudctl reauth --force-sms`, so the service is stopped while you sign in.
+
 ## Everyday Commands
 
 ```bash
 ./icloudctl start
 ./icloudctl stop
 ./icloudctl restart
+./icloudctl reauth
 ./icloudctl refresh
 ./icloudctl status
 ./icloudctl logs
@@ -156,6 +160,7 @@ What they do:
 - `restart`: restarts the service cleanly
 - `refresh`: asks the running service to crawl remote iCloud Drive metadata now
 - `status`: shows whether the service is running
+- `reauth`: signs in again (same options as `auth`) with the service stopped, then starts the service again if it was running
 - `logs`: tails the service logs
 - `doctor`: checks common setup issues
 - `hydrate`: blocks until all eligible files (per `sync_paths` / `exclude_paths`) are fully downloaded locally. Use this before copying files to ensure nothing triggers a mid-copy download. `--dry-run` shows what would be downloaded without actually downloading.
@@ -286,26 +291,30 @@ Run:
 When Apple ends the web session, the log shows one warning like this:
 
 ```text
-iCloud session expired (Authentication required for Account. (421) during download /Documents/report.pdf): downloads and uploads are paused until it is valid again. Run './icloudctl auth' then './icloudctl restart'.
+iCloud session expired (Authentication required for Account. (421) during download /Documents/report.pdf): downloads and uploads are paused until it is valid again. Run './icloudctl reauth'.
 ```
 
 Files that are already downloaded stay readable. Run:
 
 ```bash
-./icloudctl auth
-./icloudctl restart
+./icloudctl reauth
 ```
 
 Downloads and uploads also resume by themselves if a later request to iCloud succeeds; with `auto_sync: true` the scheduled refresh keeps checking. With `auto_sync: false` nothing checks on a timer, so they resume after a successful open of a file that isn't downloaded yet, `icloudctl sync`, or a restart.
 
 ### Service starts but auth fails silently (unauthenticated mode)
 
-When running under systemd (no TTY), a failed auth parks the service in unauthenticated mode instead of crashing — this prevents the service from crash-looping and triggering Apple's account lockout. You will see `UNAUTHENTICATED mode` in the logs. Fix by running:
+When running under systemd (no TTY), a failed auth parks the service in unauthenticated mode instead of crashing — this prevents the service from crash-looping and triggering Apple's account lockout. Files that are already downloaded stay readable. You will see `UNAUTHENTICATED mode` in the logs, followed by the reason and the fix:
 
-```bash
-./icloudctl auth
-./icloudctl restart
-```
+- couldn't reach iCloud at startup: run `./icloudctl restart` once the network is back
+- Apple's iCloud terms changed: run `./icloudctl reauth --accept-terms`
+- the Apple Account is locked: unlock it at iforgot.apple.com, then run `./icloudctl reauth`
+- Apple did not accept the Apple ID or password: correct `username` or `password` in `~/.config/icloud-linux/config.yaml` if needed, then run `./icloudctl reauth`. A failure of Apple's sign-in service can look the same; the `Failed to connect to iCloud` error just before says what Apple returned.
+- Apple's servers returned an error: try `./icloudctl restart` later
+- this program's files are missing or changed: run `./icloudctl restart`; if the checkout was moved, run `./icloudctl init` from its new location first
+- anything else: see the `Failed to connect to iCloud` error just before; if it persists, run `./icloudctl reauth`
+
+At boot the service often starts before the network is up, so it keeps trying to reach iCloud for up to 2 minutes (logging `Can't reach iCloud yet`) before it gives up. Meanwhile nothing is mounted, so the folder is empty.
 
 ### I want to rebuild everything locally
 

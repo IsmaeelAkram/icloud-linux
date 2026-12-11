@@ -6,6 +6,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import signal
 import shutil
@@ -172,6 +173,66 @@ def _error_summary(exc, limit=200):
     for marker in ("{", "<"):
         text = text.split(marker, 1)[0]
     return text.rstrip(" :")[:limit] or type(exc).__name__
+
+
+class ReauthRequired(RuntimeError):
+    """Signing in needs a person at a terminal, for example to enter a 2FA code."""
+
+
+# Older pyicloud releases do not define this one. It subclasses
+# PyiCloudFailedLoginException, so _sign_in_failure_reason() checks it first.
+_ACCOUNT_LOCKED_ERRORS = _exception_types(pyicloud.exceptions, "PyiCloudAccountLockedException")
+
+# A service started at boot often runs before DNS or Wi-Fi is up, so it keeps
+# trying to reach iCloud for this long before it gives up. When each attempt
+# fails quickly, they start at 0, 5, 15, 35, 75 and 120 s.
+STARTUP_NETWORK_WAIT_SECONDS = 120
+
+# What to do about each ICloudFS.auth_failure reason. ICloudFS._sign_in_advice()
+# fills in {config_path}.
+SIGN_IN_ADVICE = {
+    "offline_at_startup": (
+        "Couldn't reach iCloud at startup; serving cached files read-only. "
+        "Run './icloudctl restart' once the network is back."
+    ),
+    "terms_required": "Apple's iCloud terms changed. Run './icloudctl reauth --accept-terms'.",
+    "account_locked": (
+        "The Apple Account is locked. Unlock it at iforgot.apple.com, then run './icloudctl reauth'."
+    ),
+    # pyicloud also reports some failures of Apple's sign-in service this way.
+    "bad_credentials": (
+        "Apple did not accept the Apple ID or password, or its sign-in service failed (see the error "
+        "above). Correct the username or password in {config_path} if needed, then run "
+        "'./icloudctl reauth'."
+    ),
+    "reauth_required": "iCloud needs you to sign in again. Run './icloudctl reauth'.",
+    "server_error": "Apple's servers returned an error; try './icloudctl restart' later.",
+    "environment_error": (
+        "This program's files are missing or changed. Run './icloudctl restart'; "
+        "if the checkout was moved, run './icloudctl init' from its new location first."
+    ),
+    "unknown": "See the error above; if it persists, run './icloudctl reauth'.",
+}
+
+
+def _sign_in_failure_reason(exc):
+    """Return the SIGN_IN_ADVICE key for an error that stopped ICloudFS.init_icloud()."""
+    category = classify_icloud_error(exc)
+    if category == "network":
+        return "offline_at_startup"
+    if category == "terms":
+        return "terms_required"
+    if isinstance(exc, _ACCOUNT_LOCKED_ERRORS):
+        return "account_locked"
+    if isinstance(exc, PyiCloudFailedLoginException):
+        return "bad_credentials"
+    if isinstance(exc, ReauthRequired) or category == "auth":
+        return "reauth_required"
+    if category in ("throttled", "server"):
+        return "server_error"
+    if category == "environment":
+        return "environment_error"
+    return "unknown"
 
 
 class Stat(fuse.Stat):
@@ -1369,11 +1430,16 @@ class ICloudSyncEngine:
                         self.auth_expired_since = time.time()
                         self.auth_expired_since_mono = time.monotonic()
                 if newly_expired:
+                    if category == "terms":
+                        advice = SIGN_IN_ADVICE["terms_required"]
+                    else:
+                        advice = "Run './icloudctl reauth'."
                     self.logger.warning(
                         "iCloud session expired (%s during %s): downloads and uploads are paused "
-                        "until it is valid again. Run './icloudctl auth' then './icloudctl restart'.",
+                        "until it is valid again. %s",
                         _error_summary(exc),
                         where,
+                        advice,
                     )
             elif category == "environment":
                 summary = _error_summary(exc)
@@ -1785,6 +1851,15 @@ class ICloudSyncEngine:
 
 
 class ICloudFS(Fuse):
+    # The startup network wait sleeps and reads the clock through these, so
+    # tests can replace them.
+    _sleep = staticmethod(time.sleep)
+    _monotonic = staticmethod(time.monotonic)
+    # Why the last init_icloud() failed: {"reason", "exc_type", "at"}.
+    auth_failure = None
+    # The config file main() read; the advice for a rejected password names it.
+    config_path = None
+
     def __init__(self, *args, **kw):
         super(ICloudFS, self).__init__(*args, **kw)
         self.logger = logging.getLogger("icloud")
@@ -1846,10 +1921,12 @@ class ICloudFS(Fuse):
         """Initialise iCloud API connection.
 
         If *require_session* is False (the default when called from the systemd
-        service path), an auth failure sets self.api = None and logs a clear
-        error rather than crashing the process.  The FUSE layer will return
-        EACCES for all operations until a session is restored via
-        './icloudctl auth' followed by './icloudctl restart'.
+        service path), errors reaching iCloud are retried for up to
+        STARTUP_NETWORK_WAIT_SECONDS. If signing in still fails, self.api is
+        set to None, self.auth_failure records why, and the log says what to do,
+        rather than crashing the process.  The FUSE layer will return EACCES
+        for writes until the service restarts with a session, for example
+        after './icloudctl reauth'.
         """
         self.username = username
         self.password = password
@@ -1858,7 +1935,7 @@ class ICloudFS(Fuse):
         if cookie_dir:
             os.makedirs(cookie_dir, exist_ok=True)
 
-        try:
+        def sign_in():
             # Resolve Apple account partition (fixes 421 redirect for non-default shards)
             import requests as _req
             _r = _req.post("https://setup.icloud.com/setup/ws/1/validate", json={}, timeout=10)
@@ -1872,6 +1949,12 @@ class ICloudFS(Fuse):
                     f"https://p{_partition}-setup.icloud.com/setup/ws/1"
                 )
             self.api.authenticate()
+
+        try:
+            if require_session:
+                sign_in()  # Interactive runs fail fast.
+            else:
+                self._retry_while_offline(sign_in)
             if self.api.requires_2fa:
                 if sys.stdin.isatty():
                     print("Two-factor authentication required.")
@@ -1881,9 +1964,9 @@ class ICloudFS(Fuse):
                     if result and not self.api.is_trusted_session:
                         self.api.trust_session()
                 else:
-                    raise RuntimeError(
+                    raise ReauthRequired(
                         "2FA required, but no interactive terminal is available. "
-                        "Run './icloudctl auth' first to establish a trusted session."
+                        "Run './icloudctl reauth' to establish a trusted session."
                     )
 
             if self.api.requires_2sa:
@@ -1900,26 +1983,65 @@ class ICloudFS(Fuse):
                     if not self.api.validate_verification_code(device, code):
                         raise RuntimeError("Failed to verify 2SA code")
                 else:
-                    raise RuntimeError(
+                    raise ReauthRequired(
                         "2SA required, but no interactive terminal is available. "
-                        "Run './icloudctl auth' first to establish a trusted session."
+                        "Run './icloudctl reauth' to establish a trusted session."
                     )
 
             if self.api.requires_2fa or self.api.requires_2sa:
-                raise RuntimeError("Additional authentication still required after code verification.")
+                raise ReauthRequired("Additional authentication still required after code verification.")
 
         except Exception as exc:
-            self.logger.error("Failed to connect to iCloud: %s", exc)
+            detail = str(exc)
+            cause = exc.__cause__
+            if cause is not None and str(cause) not in detail:
+                # pyicloud raises "Invalid email/password combination." from any
+                # failed sign-in request, server errors included; show which.
+                detail = "%s (%s)" % (detail, _error_summary(cause))
+            self.logger.error("Failed to connect to iCloud: %s", detail)
+            self.auth_failure = {
+                "reason": _sign_in_failure_reason(exc),
+                "exc_type": type(exc).__name__,
+                "at": time.time(),
+            }
             if require_session:
                 raise
             # Non-fatal path: park in unauthenticated state.  The FUSE layer
             # will return EACCES for all operations; the service stays up and
             # won't trigger Apple's lockout by crash-looping.
-            self.logger.error(
-                "Service starting in UNAUTHENTICATED mode.  "
-                "Run './icloudctl auth' then './icloudctl restart' to restore access."
-            )
+            self.logger.error("Service starting in UNAUTHENTICATED mode. %s", self._sign_in_advice())
             self.api = None
+
+    def _sign_in_advice(self):
+        """Return what to do about the missing iCloud session, for log messages."""
+        reason = (self.auth_failure or {}).get("reason")
+        advice = SIGN_IN_ADVICE.get(reason, SIGN_IN_ADVICE["unknown"])
+        return advice.format(config_path=self.config_path or "the config file")
+
+    def _retry_while_offline(self, func):
+        """Call *func*, retrying while iCloud can't be reached.
+
+        Only errors that classify_icloud_error() calls "network" are retried,
+        after 5, 10, 20 and 40 seconds and then at most every 60, until
+        STARTUP_NETWORK_WAIT_SECONDS have passed since the first attempt.
+        Anything else is raised at once: retrying a rejected sign-in could trip
+        Apple's account lockout.
+        """
+        started = self._monotonic()
+        attempt = 1
+        while True:
+            try:
+                return func()
+            except Exception as exc:
+                remaining = STARTUP_NETWORK_WAIT_SECONDS - (self._monotonic() - started)
+                if remaining <= 0 or classify_icloud_error(exc) != "network":
+                    raise
+                delay = min(60, 5 * 2 ** (attempt - 1), math.ceil(remaining))
+                self.logger.warning(
+                    "Can't reach iCloud yet (attempt %s): %s; retrying in %ss", attempt, exc, delay
+                )
+                self._sleep(delay)
+            attempt += 1
 
     def _is_authenticated(self):
         """Return True if a live iCloud session is available."""
@@ -2034,7 +2156,7 @@ class ICloudFS(Fuse):
                 # No session: serve what we have locally; remote files return EIO
                 if not self.mirror.exists(path):
                     self.logger.warning(
-                        "Cannot hydrate %s: no iCloud session. Run './icloudctl auth' then restart.", path
+                        "Cannot hydrate %s: no iCloud session. %s", path, self._sign_in_advice()
                     )
                     return -errno.EIO
                 return 0
@@ -2084,7 +2206,7 @@ class ICloudFS(Fuse):
                 if self.sync_engine is None:
                     # No session — cannot hydrate; if placeholder exists it has no data
                     self.logger.warning(
-                        "Cannot hydrate %s: no iCloud session. Run './icloudctl auth' then restart.", path
+                        "Cannot hydrate %s: no iCloud session. %s", path, self._sign_in_advice()
                     )
                     return -errno.EIO
                 self.sync_engine.ensure_local_file(path)
@@ -2394,6 +2516,7 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     fs.parser.add_option("-v", "--debug", dest="debug", action="store_true", help="Enable debug logging")
     fs.parse(errex=1)
     args = fs.cmdline[0]
+    fs.config_path = args.config
 
     log_level = logging.DEBUG if args.debug else logging.INFO
     log_path = os.environ.get("ICLOUD_LOG_PATH", os.path.expanduser("~/.local/state/icloud-linux/icloud.log"))
