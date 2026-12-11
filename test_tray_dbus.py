@@ -392,6 +392,7 @@ def _helper_sni():
     import gi
     gi.require_version("Gio", "2.0")
     from gi.repository import Gio, GLib
+    import tray_model
 
     server = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     registered = []
@@ -463,6 +464,11 @@ def _helper_sni():
                 continue
             if child_props.get("type") == "separator":
                 labels.append("--")
+            elif child_props.get("children-display") == "submenu":
+                # Written the way tray_model.visible_labels() writes a submenu.
+                labels.append(child_props.get("label", "") + tray_model.SUBMENU_MARK)
+                labels.extend("    " + row[1].get("label", "") for row in child[2]
+                              if row[1].get("visible", True) is not False)
             else:
                 labels.append(child_props.get("label", ""))
                 ids[child_props.get("label", "")] = child_id

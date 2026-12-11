@@ -61,7 +61,7 @@ def _base_snapshot(now, now_mono):
                 "duration_s": 702.3,
                 "complete": True,
                 "cancelled": False,
-                "folders": 2032,
+                "folders": 2030,
                 "folders_failed": 0,
                 "entries": 18450,
                 "applied": {"added": 3, "changed": 1, "removed": 1, "detached": 0, "conflicts": 0},
@@ -159,7 +159,12 @@ def scenarios(now=None, now_mono=None):
     result["failed"] = _scenario(
         stopped_snapshot, _stopped_unit(result="exit-code", active="failed", sub="failed", status=1), "failed"
     )
-    result["stopped"] = _scenario(stopped_snapshot, _stopped_unit(), "stopped")
+    # Three changes didn't upload before it stopped.
+    result["stopped"] = _scenario(
+        snap(phase="stopped", mounted=False, heartbeat_mono=now_mono - 600, updated_at=now - 600,
+             queue__uploads_pending=3, queue__uploads_pending_at=now - 900),
+        _stopped_unit(), "stopped",
+    )
     result["stopped-after-timeout"] = _scenario(
         stopped_snapshot, _stopped_unit(result="timeout", active="failed", sub="failed"), "stopped"
     )
@@ -216,8 +221,10 @@ def scenarios(now=None, now_mono=None):
     result["download-stuck"] = _scenario(
         snap(
             transfers=[{"kind": "download", "state": "active", "cause": "background", "path": "/Videos/big.mov",
-                        "started_at": now - 11400, "active_since": now - 11400, "size": 734003200}],
-            transfers_total=1,
+                        "started_at": now - 11400, "active_since": now - 11400, "size": 734003200},
+                       {"kind": "download", "state": "waiting", "cause": "open", "path": "/Work/slides.key",
+                        "started_at": now - 75, "active_since": None, "size": 5242880}],
+            transfers_total=2,
             queue__downloads_queued=4,
         ),
         unit, "download_stuck",
@@ -277,7 +284,8 @@ def scenarios(now=None, now_mono=None):
         snap(config__auto_sync=False, queue__uploads_pending=3, queue__local_change_at=now - 60), unit, "up_to_date"
     )
     result["partial-check"] = _scenario(
-        snap(crawl__last__complete=False, crawl__last__folders_failed=81), unit, "up_to_date"
+        snap(crawl__last__complete=False, crawl__last__folders_failed=81, crawl__next_due_at=now + 300),
+        unit, "up_to_date",
     )
     return result
 

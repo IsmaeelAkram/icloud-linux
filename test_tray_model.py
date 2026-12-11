@@ -42,8 +42,9 @@ def demo_view(name, **context):
     return tray_model.build_view(state, snapshot, unit, NOW, extra)
 
 
-# Every demo state's icon, SNI status and visible menu ("--" is a separator),
-# at NOW. Transfer rows, the queue line, Problems and Recent Activity come later.
+# Every demo state's icon, SNI status and visible menu ("--" is a separator; a
+# submenu is "Label \u25b8" followed by its rows indented by four spaces), at
+# NOW. These are the plan's menus A to E, with the fixtures' times and counts.
 EXPECTED_MENUS = {
     'not-set-up': ('dialog-error', 'NeedsAttention', [
         "iCloud Drive isn't set up",
@@ -90,6 +91,15 @@ EXPECTED_MENUS = {
         'iCloud Drive is stopped',
         "The iCloud Drive folder isn't available.",
         '--',
+        '3 changes will upload when it starts (as of 14:07)',
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
+        '--',
         'View Log\u2026',
         'Start iCloud Drive',
         '--',
@@ -99,6 +109,13 @@ EXPECTED_MENUS = {
         'iCloud Drive is stopped',
         "The iCloud Drive folder isn't available.",
         'It took too long to stop and was ended.',
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
         '--',
         'View Log\u2026',
         'Start iCloud Drive',
@@ -158,6 +175,13 @@ EXPECTED_MENUS = {
         'Its program files were moved or changed while it was running.',
         'Restart iCloud Drive',
         '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
+        '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
         'View Log\u2026',
@@ -170,6 +194,16 @@ EXPECTED_MENUS = {
         'Reconnect (restarts iCloud Drive; usually fixes this)',
         'Sign In Again\u2026',
         '--',
+        '3 changes waiting to upload',
+        "Couldn't open 2 files that aren't downloaded yet",
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
+        '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
         'View Log\u2026',
@@ -180,6 +214,13 @@ EXPECTED_MENUS = {
         'iCloud sign-in required',
         'iCloud Drive started without a valid session; the folder is read-only.',
         'Sign In Again\u2026',
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
         '--',
         'Open iCloud Drive Folder',
         'View Log\u2026',
@@ -192,6 +233,13 @@ EXPECTED_MENUS = {
         'Accept the updated terms to keep syncing.',
         'Review and Accept Terms\u2026',
         '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
+        '--',
         'Open iCloud Drive Folder',
         'View Log\u2026',
         'Restart iCloud Drive',
@@ -202,6 +250,13 @@ EXPECTED_MENUS = {
         'Apple ID or password not accepted',
         'Fix it with ./icloudctl configure, then sign in again.',
         'Sign In Again\u2026',
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
         '--',
         'Open iCloud Drive Folder',
         'View Log\u2026',
@@ -214,6 +269,13 @@ EXPECTED_MENUS = {
         'Unlock it at iforgot.apple.com, then sign in again.',
         'Sign In Again\u2026',
         '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
+        '--',
         'Open iCloud Drive Folder',
         'View Log\u2026',
         'Restart iCloud Drive',
@@ -225,6 +287,13 @@ EXPECTED_MENUS = {
         "It couldn't reach iCloud at startup; the folder is read-only until it reconnects.",
         'Reconnect (restarts iCloud Drive; usually fixes this)',
         '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
+        '--',
         'Open iCloud Drive Folder',
         'View Log\u2026',
         '--',
@@ -233,6 +302,13 @@ EXPECTED_MENUS = {
     'offline': ('network-offline', 'Active', [
         "Can't reach iCloud \u2014 retrying",
         'Downloaded files still open; changes are queued.',
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
         '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
@@ -245,6 +321,13 @@ EXPECTED_MENUS = {
         "The disk holding iCloud Drive's cache is full",
         'Downloads and saves fail until space is freed (120 MB free).',
         '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
+        '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
         'View Log\u2026',
@@ -255,6 +338,13 @@ EXPECTED_MENUS = {
     'icloud-errors': ('dialog-warning', 'Active', [
         'iCloud is responding with errors \u2014 retrying',
         'Transfers resume on their own.',
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
         '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
@@ -268,6 +358,17 @@ EXPECTED_MENUS = {
         'big.mov \u2014 Videos has been downloading for 3 h 10 min; other downloads and file opens wait behind it.',
         'Restart iCloud Drive',
         '--',
+        '\u2193 Downloading big.mov \u2014 Videos \xb7 3 h 10 min',
+        '\u2193 slides.key \u2014 Work \xb7 an app is waiting for this file \xb7 waiting 75 s behind big.mov',
+        '4 downloads waiting',
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
+        '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
         'View Log\u2026',
@@ -278,6 +379,16 @@ EXPECTED_MENUS = {
         "2 items can't sync",
         'Signed in \xb7 last checked 4 min ago',
         '--',
+        'Problems (2) \u25b8',
+        "    Couldn't upload Taxes 2025.pdf \u2014 Documents \xb7 iCloud server error (500) \xb7 12 tries since 13:27 \xb7 your copy is safe",
+        "    Can't upload notes.md \u2014 Drafts \xb7 its folder isn't on iCloud yet",
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
+        '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
         'View Log\u2026',
@@ -287,10 +398,25 @@ EXPECTED_MENUS = {
     ]),
     'syncing': ('emblem-synchronizing', 'Active', [
         'Syncing 107 items',
-        'Signed in \xb7 checking iCloud for changes (340 of ~2,032 folders)',
+        'Signed in \xb7 last checked 14 min ago',
+        '--',
+        '\u2191 Uploading budget.xlsx \u2014 Documents/Finance \xb7 12 s',
+        '\u2193 Downloading IMG\u02cd0042.jpg \u2014 Photos/2025 \xb7 3 s',
+        '\u2193 slides.key \u2014 Work \xb7 an app is waiting for this file',
+        '105 downloads waiting \xb7 12 done \xb7 1 change waiting to upload',
+        'Checking iCloud for changes (you asked): 340 of ~2,030 folders',
+        '--',
+        'Problems (1) \u25b8',
+        "    Couldn't download big.mov \u2014 Videos \xb7 iCloud didn't respond \xb7 4 tries since 14:10",
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
         '--',
         'Open iCloud Drive Folder',
-        'Checking for Changes\u2026 (340 of ~2,032 folders)',
+        'Checking for Changes\u2026',
         'View Log\u2026',
         'Restart iCloud Drive',
         '--',
@@ -299,6 +425,13 @@ EXPECTED_MENUS = {
     'idle': ('weather-overcast', 'Active', [
         'iCloud Drive is up to date',
         'Signed in \xb7 last checked 4 min ago',
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
         '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
@@ -309,7 +442,14 @@ EXPECTED_MENUS = {
     ]),
     'idle-checking': ('weather-overcast', 'Active', [
         'iCloud Drive is up to date',
-        'Signed in \xb7 checking iCloud for changes (1,204 of ~2,032 folders)',
+        'Signed in \xb7 checking iCloud for changes (1,204 of ~2,030 folders)',
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
         '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
@@ -322,6 +462,13 @@ EXPECTED_MENUS = {
         'iCloud Drive is up to date',
         "Automatic sync is off \xb7 3 changes aren't uploaded",
         '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
+        '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
         'View Log\u2026',
@@ -331,7 +478,14 @@ EXPECTED_MENUS = {
     ]),
     'partial-check': ('weather-overcast', 'Active', [
         'iCloud Drive is up to date',
-        "Last check incomplete: 81 folders couldn't be listed \xb7 will retry in 1 min",
+        "Last check incomplete: 81 folders couldn't be listed \xb7 will retry in 5 min",
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
         '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
@@ -345,6 +499,16 @@ EXPECTED_MENUS = {
         "Reconnecting didn't help \u2014 sign in again.",
         'Sign In Again\u2026',
         'Reconnect (restarts iCloud Drive; usually fixes this)',
+        '--',
+        '3 changes waiting to upload',
+        "Couldn't open 2 files that aren't downloaded yet",
+        '--',
+        'Recent Activity \u25b8',
+        '    \u2191 Uploaded report.pdf \u2014 Documents \xb7 2 min ago',
+        '    \u2193 Downloaded 12 files \u2014 latest IMG\u02cd0042.jpg \xb7 9 min ago',
+        '    \u2715 Deleted old-draft.txt \u2014 Notes \xb7 25 min ago',
+        '    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, \u2026) \xb7 31 min ago',
+        '    \u2192 Moved notes.md to Archive \xb7 1 h ago',
         '--',
         'Open iCloud Drive Folder',
         'Check iCloud for Changes Now',
@@ -372,13 +536,21 @@ def assert_valid_view(test, view):
     for before, after in zip(visible, visible[1:]):
         test.assertFalse(before["kind"] == after["kind"] == "separator", view)
     for row in view["rows"].values():
-        test.assertIsInstance(row["label"], str)
-        test.assertNotIn("_", row["label"])
-        test.assertFalse(set(row["label"]) & CONTROL_OR_BIDI, ascii(row["label"]))
-        test.assertLessEqual(len(row["label"]), tray_model.LABEL_LIMIT)
+        for label in [row["label"]] + list(row["children"]):
+            test.assertIsInstance(label, str)
+            test.assertNotIn("_", label)
+            test.assertFalse(set(label) & CONTROL_OR_BIDI, ascii(label))
+            test.assertLessEqual(len(label), tray_model.LABEL_LIMIT)
         if row["kind"] == "info":
             test.assertFalse(row["sensitive"])
             test.assertIsNone(row["action"])
+        if row["kind"] == "submenu":
+            test.assertIsNone(row["action"])
+            test.assertLessEqual(len(row["children"]), tray_model.SUBMENU_ROWS[row["key"]])
+            if row["visible"]:
+                test.assertTrue(row["sensitive"] and row["children"] and all(row["children"]), row)
+        else:
+            test.assertEqual(row["children"], [])
         if row["kind"] == "action" and row["visible"]:
             test.assertIn(row["action"], tray_model.ACTIONS)
     test.assertTrue(view["rows"]["quit"]["visible"])
@@ -506,6 +678,236 @@ class ActionRuleTests(unittest.TestCase):
         view = demo_view("idle", error=True)
         self.assertEqual(view["rows"]["detail2"]["label"], tray_model.ERROR_HEADLINE)
         self.assertEqual(view["icon"], "weather-overcast-symbolic")
+
+
+def inputs(name):
+    """Return (state, snapshot, unit) for a fixture, with the snapshot open to changes."""
+    state, snapshot, unit, _ = tray_model.demo_inputs(name, NOW, NOW_MONO)
+    return state, copy.deepcopy(snapshot), unit
+
+
+def rebuild(snapshot, unit, **context):
+    """Derive the state again for a changed snapshot and build its view."""
+    state = icloud_status.derive_state(snapshot, unit, NOW_MONO, now=NOW)
+    return tray_model.build_view(state, snapshot, unit, NOW, context)
+
+
+def transfer(path, state="waiting", cause="background", kind="download", started=10, size=1000):
+    return {"kind": kind, "state": state, "cause": cause, "path": path, "started_at": NOW - started,
+            "active_since": NOW - started if state == "active" else None, "size": size}
+
+
+def problem(index, op="download", category="network", count=4):
+    path = "/Folder/file-%02d.txt" % index
+    return {"key": "%s:%s" % (op, path), "op": op, "path": path, "category": category,
+            "summary": "iCloud didn't respond", "count": count, "first_at": NOW - 300, "last_at": NOW - index}
+
+
+def activity(op, path=None, at=60, **fields):
+    entry = {"id": 1, "at": None if at is None else NOW - at, "op": op, "path": path, "to": None, "count": None, "sample": None,
+             "detail": None}
+    entry.update(fields)
+    return entry
+
+
+class FileRowTests(unittest.TestCase):
+    """Transfers, the queue and check lines, Problems and Recent Activity (menus A to E)."""
+
+    def test_rows_are_information_only(self):
+        rows = demo_view("syncing")["rows"]
+        for key in ("transfer1", "transfer2", "transfer3", "queue", "check"):
+            self.assertTrue(rows[key]["visible"], key)
+            self.assertFalse(rows[key]["sensitive"], key)
+            self.assertIsNone(rows[key]["action"], key)
+        for key in ("problems", "activity"):
+            self.assertEqual(rows[key]["kind"], "submenu")
+            self.assertTrue(rows[key]["sensitive"], "a submenu must open")
+            self.assertIsNone(rows[key]["action"])
+        self.assertEqual(rows["problems"]["label"], "Problems (1)")
+        self.assertEqual(rows["activity"]["label"], "Recent Activity")
+
+    def test_at_most_three_transfers_then_n_more(self):
+        _, snapshot, unit = inputs("syncing")
+        snapshot["transfers_total"] = 7
+        labels = tray_model.visible_labels(rebuild(snapshot, unit))
+        self.assertEqual(labels[3:7], [
+            "\u2191 Uploading budget.xlsx \u2014 Documents/Finance \u00b7 12 s",
+            "\u2193 Downloading IMG\u02cd0042.jpg \u2014 Photos/2025 \u00b7 3 s",
+            "\u2193 slides.key \u2014 Work \u00b7 an app is waiting for this file",
+            "4 more",
+        ])
+
+    def test_waiting_rows_say_why_after_a_minute(self):
+        _, snapshot, unit = inputs("idle")
+        snapshot["transfers"] = [
+            transfer("/Videos/big.mov", state="active", started=400, size=10 ** 9),
+            transfer("/Photos/a.jpg", started=30),
+            transfer("/Photos/b.jpg", started=200),
+            transfer("/Work/c.key", cause="open", started=75),
+        ]
+        snapshot["transfers_total"] = 4
+        rows = rebuild(snapshot, unit)["rows"]
+        self.assertEqual(rows["transfer1"]["label"], "\u2193 Downloading big.mov \u2014 Videos \u00b7 6 min")
+        self.assertEqual(rows["transfer2"]["label"], "\u2193 a.jpg \u2014 Photos \u00b7 waiting")
+        self.assertEqual(rows["transfer3"]["label"], "\u2193 b.jpg \u2014 Photos \u00b7 waiting 3 min behind big.mov")
+        self.assertEqual(rows["transfer_more"]["label"], "1 more")
+        snapshot["transfers"] = [transfer("/Work/c.key", cause="open", started=75),
+                                 transfer("/Work/d.key", cause="revalidate", state="active", started=5)]
+        snapshot["transfers_total"] = 2
+        rows = rebuild(snapshot, unit)["rows"]
+        self.assertEqual(rows["transfer1"]["label"],
+                         "\u2193 c.key \u2014 Work \u00b7 an app is waiting for this file \u00b7 waiting 75 s behind d.key")
+        self.assertEqual(rows["transfer2"]["label"],
+                         "\u2193 Downloading d.key \u2014 Work \u00b7 5 s \u00b7 an app is waiting for this file")
+        self.assertFalse(rows["transfer_more"]["visible"])
+        # Nothing active: just how long it has waited.
+        snapshot["transfers"] = [transfer("/Photos/a.jpg", started=90)]
+        snapshot["transfers_total"] = 1
+        self.assertEqual(rebuild(snapshot, unit)["rows"]["transfer1"]["label"],
+                         "\u2193 a.jpg \u2014 Photos \u00b7 waiting 90 s")
+
+    def test_queue_line_doesnt_count_uploads_listed_under_problems(self):
+        _, snapshot, unit = inputs("problems")
+        self.assertFalse(rebuild(snapshot, unit)["rows"]["queue"]["visible"])
+        snapshot["queue"]["uploads_pending"] = 4
+        self.assertEqual(rebuild(snapshot, unit)["rows"]["queue"]["label"], "2 changes waiting to upload")
+        # Automatic sync off: line 2 says it, the queue line doesn't repeat it.
+        _, snapshot, unit = inputs("auto-sync-off")
+        self.assertFalse(rebuild(snapshot, unit)["rows"]["queue"]["visible"])
+
+    def test_check_line_is_for_checks_you_asked_for(self):
+        _, snapshot, unit = inputs("idle")
+        view = rebuild(snapshot, unit, check_requested=True)
+        self.assertEqual(view["rows"]["check"]["label"], "Checking iCloud for changes (you asked)\u2026")
+        self.assertEqual(view["rows"]["check_now"]["label"], "Checking for Changes\u2026")
+        snapshot["crawl"].update(running=True, reason="manual", folders_scanned=12, last=None)
+        view = rebuild(snapshot, unit)
+        self.assertEqual(view["rows"]["check"]["label"], "Checking iCloud for changes (you asked): 12 folders so far")
+        self.assertEqual(view["rows"]["line2"]["label"], "Signed in")
+        self.assertFalse(view["rows"]["check_now"]["sensitive"])
+        # A scheduled check shows on line 2 only.
+        view = demo_view("idle-checking")
+        self.assertFalse(view["rows"]["check"]["visible"])
+        self.assertTrue(view["rows"]["check_now"]["sensitive"])
+
+    def test_problems_show_eight_then_n_more(self):
+        _, snapshot, unit = inputs("idle")
+        snapshot["problems"] = [problem(index) for index in range(20)]
+        snapshot["problems_total"] = 25
+        row = rebuild(snapshot, unit)["rows"]["problems"]
+        self.assertEqual(row["label"], "Problems (25)")
+        self.assertEqual(len(row["children"]), 9)
+        self.assertEqual(row["children"][0],
+                         "Couldn't download file-00.txt \u2014 Folder \u00b7 iCloud didn't respond \u00b7 4 tries since 14:12")
+        self.assertEqual(row["children"][-1], "17 more")
+
+    def test_problem_rows(self):
+        def label(**fields):
+            row = problem(1)
+            row.update(fields)
+            return tray_model.problem_label(icloud_status._coerce_problem(row), NOW)
+        self.assertEqual(label(op="upload", count=1), "Couldn't upload file-01.txt \u2014 Folder \u00b7 "
+                                                      "iCloud didn't respond \u00b7 your copy is safe")
+        self.assertEqual(label(op="upload", count=3, first_at=NOW - 86400),
+                         "Couldn't upload file-01.txt \u2014 Folder \u00b7 iCloud didn't respond \u00b7 3 tries "
+                         "since Dec 10 \u00b7 your copy is safe")
+        self.assertEqual(label(op="upload", category="blocked", summary="its folder isn't on iCloud yet"),
+                         "Can't upload file-01.txt \u2014 Folder \u00b7 its folder isn't on iCloud yet")
+        self.assertEqual(label(op="delete", count=2, first_at=None),
+                         "Couldn't delete file-01.txt \u2014 Folder \u00b7 iCloud didn't respond \u00b7 2 tries")
+
+    def test_activity_rows(self):
+        cases = [
+            (activity("downloaded", "/Work/slides.key"), "\u2193 Downloaded slides.key \u2014 Work \u00b7 1 min ago"),
+            (activity("downloaded", "/Photos/b.jpg", count=1), "\u2193 Downloaded b.jpg \u2014 Photos \u00b7 1 min ago"),
+            (activity("refreshed_on_open", "/Notes/todo.txt", at=10),
+             "\u2193 Got the newest todo.txt \u2014 Notes when it was opened \u00b7 just now"),
+            (activity("renamed", "/Notes/a.txt", to="/Notes/b.txt", at=7200),
+             "\u2192 Renamed a.txt to b.txt \u2014 Notes \u00b7 2 h ago"),
+            (activity("moved", "/Archive/b.txt", to="/b.txt", at=3 * 3600),
+             "\u2192 Moved b.txt to iCloud Drive \u00b7 at 11:17"),
+            (activity("folder_created", "/New Folder", at=86400), "\u2191 Created folder New Folder \u00b7 on Dec 10"),
+            (activity("conflict", "/Notes/plan.txt", to="/Notes/plan.txt.local-conflict-20261211"),
+             "\u26a0 Changed in two places: plan.txt \u2014 Notes \u00b7 your version was kept as a copy \u00b7 1 min ago"),
+            (activity("remote_changes", count=2, sample=["a.txt", "b.txt"], detail="2 added"),
+             "From iCloud: 2 added (a.txt, b.txt) \u00b7 1 min ago"),
+            (activity("remote_changes", count=4), "From iCloud: 4 changes \u00b7 1 min ago"),
+            (activity("deleted", at=None), "\u2715 Deleted a file"),
+        ]
+        for raw, expected in cases:
+            entry = icloud_status._coerce_activity(raw)
+            self.assertEqual(tray_model.activity_label(entry, NOW), expected, raw)
+
+    def test_recent_activity_shows_the_newest_ten(self):
+        _, snapshot, unit = inputs("idle")
+        snapshot["activity"] = [activity("uploaded", "/Docs/f%02d.txt" % index, at=index * 60)
+                                for index in range(30)]
+        row = rebuild(snapshot, unit)["rows"]["activity"]
+        self.assertEqual(len(row["children"]), 10)
+        self.assertTrue(row["children"][0].startswith("\u2191 Uploaded f00.txt"))
+        self.assertTrue(row["children"][-1].startswith("\u2191 Uploaded f09.txt"))
+        snapshot["activity"] = []
+        self.assertFalse(rebuild(snapshot, unit)["rows"]["activity"]["visible"])
+
+    def test_a_big_refresh_is_one_from_icloud_row(self):
+        _, snapshot, unit = inputs("idle")
+        snapshot["activity"] = [activity(
+            "remote_changes", count=1300, at=5, detail="1290 added, 6 changed, 4 removed",
+            sample=["IMG_0000.jpg", "IMG_0001.jpg", "IMG_0002.jpg"],
+        )]
+        self.assertEqual(rebuild(snapshot, unit)["rows"]["activity"]["children"], [
+            "From iCloud: 1290 added, 6 changed, 4 removed (IMG\u02cd0000.jpg, IMG\u02cd0001.jpg, IMG\u02cd0002.jpg, "
+            "\u2026) \u00b7 just now",
+        ])
+
+    def test_conditions_that_explain_failures_hide_per_file_rows(self):
+        for name in ("session-expired", "sign-in-required", "offline", "started-offline", "icloud-errors",
+                     "needs-restart", "disk-full"):
+            _, snapshot, unit = inputs(name)
+            snapshot["transfers"] = [transfer("/Photos/a.jpg", state="active")]
+            snapshot["transfers_total"] = 1
+            snapshot["problems"] = [problem(1)]
+            snapshot["problems_total"] = 1
+            snapshot["queue"]["downloads_queued"] = 3
+            view = rebuild(snapshot, unit)
+            with self.subTest(name):
+                self.assertEqual(view["state_id"], status_fixtures.scenarios(NOW, NOW_MONO)[name]["expect"])
+                for key in ("transfer1", "transfer_more", "problems"):
+                    self.assertFalse(view["rows"][key]["visible"], key)
+                self.assertTrue(view["rows"]["queue"]["label"].startswith("3 downloads waiting"))
+                self.assertTrue(view["rows"]["activity"]["visible"])
+                self.assertNotIn("file-01.txt", " ".join(tray_model.visible_labels(view)))
+
+    def test_open_failures_while_signed_out(self):
+        _, snapshot, unit = inputs("session-expired")
+        snapshot["suppressed_open_failures"] = 1
+        self.assertEqual(rebuild(snapshot, unit)["rows"]["open_failures"]["label"],
+                         "Couldn't open 1 file that isn't downloaded yet")
+
+    def test_no_file_rows_without_a_trusted_snapshot(self):
+        for name in ("not-responding", "status-unavailable", "starting", "first-crawl", "failed", "keeps-stopping",
+                     "restarting", "signing-in", "not-set-up"):
+            rows = demo_view(name)["rows"]
+            for key in ("transfer1", "queue", "check", "open_failures", "problems", "activity"):
+                self.assertFalse(rows[key]["visible"], (name, key))
+
+    def test_stopped_shows_what_the_last_run_left(self):
+        state, snapshot, unit = inputs("stopped")
+        snapshot["config"]["auto_sync"] = False
+        snapshot["queue"]["uploads_pending"] = 1
+        view = tray_model.build_view(state, snapshot, unit, NOW)
+        self.assertEqual(view["rows"]["queue"]["label"], "1 change isn't uploaded (as of 14:07)")
+        snapshot["queue"]["uploads_pending"] = None
+        snapshot["updated_at"] = "x"
+        view = tray_model.build_view(state, snapshot, unit, NOW)
+        self.assertFalse(view["rows"]["queue"]["visible"])
+        self.assertTrue(view["rows"]["activity"]["visible"])
+        # No status file at all: just the service state.
+        view = tray_model.build_view(state, None, unit, NOW)
+        self.assertEqual(tray_model.visible_labels(view), [
+            "iCloud Drive is stopped", "The iCloud Drive folder isn't available.", "--", "View Log\u2026",
+            "Start iCloud Drive", "--", "Quit Status Icon",
+        ])
 
 
 class SanitizeTests(unittest.TestCase):

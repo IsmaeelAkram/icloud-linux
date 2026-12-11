@@ -626,7 +626,11 @@ def make_indicator(ns, indicator_id, icon):
 
 
 class GtkUI:
-    """The indicator and its menu: one Gtk item per tray_model slot, updated in place."""
+    """The indicator and its menu: one Gtk item per tray_model slot, updated in place.
+
+    A submenu slot gets a Gtk.Menu with SUBMENU_ROWS[key] greyed rows, also
+    updated in place, so the menu's structure never changes.
+    """
 
     def __init__(self, ns, indicator_id, on_activate, quit_callback):
         self.ns = ns
@@ -634,6 +638,7 @@ class GtkUI:
         self.quit_callback = quit_callback
         self.menu = Gtk.Menu()
         self.items = {}
+        self.children = {}
         self.shown = {}
         for key, kind in tray_model.SLOTS:
             if kind == "separator":
@@ -643,6 +648,8 @@ class GtkUI:
                 item.set_use_underline(False)
                 if kind == "action":
                     item.connect("activate", lambda _item, slot=key: on_activate(slot))
+                elif kind == "submenu":
+                    item.set_submenu(self._submenu(key))
                 else:
                     item.set_sensitive(False)
             item.set_visible(False)
@@ -655,6 +662,21 @@ class GtkUI:
         self.indicator.set_secondary_activate_target(self.items["open_folder"])
         self.icon = None
 
+    def _submenu(self, key):
+        Gtk = self.ns.Gtk
+        submenu = Gtk.Menu()
+        children = []
+        for _ in range(tray_model.SUBMENU_ROWS[key]):
+            child = Gtk.MenuItem(label="")
+            child.set_use_underline(False)
+            child.set_sensitive(False)
+            child.set_visible(False)
+            submenu.append(child)
+            children.append(child)
+        submenu.show()
+        self.children[key] = children
+        return submenu
+
     def update(self, view):
         for key, row in view["rows"].items():
             item = self.items.get(key)
@@ -665,6 +687,8 @@ class GtkUI:
                 item.set_label(row["label"])
             if row["sensitive"] != last.get("sensitive") and row["kind"] == "action":
                 item.set_sensitive(row["sensitive"])
+            if row["kind"] == "submenu":
+                self._update_children(key, row["children"], last.get("children") or [])
             if row["visible"] != last.get("visible"):
                 item.set_visible(row["visible"])
             self.shown[key] = dict(row)
@@ -679,6 +703,17 @@ class GtkUI:
                 else AppIndicator.IndicatorStatus.ACTIVE
             self.indicator.set_status(status)
             self.icon = icon
+
+    def _update_children(self, key, labels, shown):
+        for index, child in enumerate(self.children.get(key, ())):
+            label = labels[index] if index < len(labels) else None
+            before = shown[index] if index < len(shown) else None
+            if label == before:
+                continue
+            if label is not None:
+                child.set_label(label)
+            if (label is None) != (before is None):
+                child.set_visible(label is not None)
 
     def quit(self):
         self.quit_callback(0)

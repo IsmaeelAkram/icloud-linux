@@ -5,6 +5,7 @@ Standard library only; runs under the venv Python and /usr/bin/python3.
 """
 
 import contextlib
+import copy
 import io
 import json
 import os
@@ -540,6 +541,30 @@ class GtkUITests(unittest.TestCase):
         self.assertLessEqual(changed, {"set_label", "set_visible", "set_sensitive"})
         self.assertFalse(self.ui.items["restart"].visible)
         self.assertEqual(self.ui.items["primary1"].label, "Reconnect (restarts iCloud Drive; usually fixes this)")
+
+    def test_submenus_have_fixed_rows_updated_in_place(self):
+        activity = self.ui.items["activity"]
+        self.assertIsInstance(activity.submenu, FakeMenu)
+        self.assertEqual(len(activity.submenu.children), tray_model.SUBMENU_ROWS["activity"])
+        self.assertEqual(len(self.ui.items["problems"].submenu.children), tray_model.SUBMENU_ROWS["problems"])
+        for child in activity.submenu.children:
+            self.assertEqual((child.sensitive, child.visible, child.handlers), (False, False, []))
+        idle = self.views["idle"]
+        self.ui.update(idle)
+        self.assertTrue(activity.visible)
+        self.assertEqual([child.label for child in activity.submenu.children if child.visible],
+                         idle["rows"]["activity"]["children"])
+        FakeWidget.log = []
+        self.ui.update(idle)
+        self.assertEqual(FakeWidget.log, [])
+        fewer = copy.deepcopy(idle)
+        fewer["rows"]["activity"]["children"] = fewer["rows"]["activity"]["children"][:2]
+        self.ui.update(fewer)
+        hidden = activity.submenu.children[2:5]
+        self.assertEqual(FakeWidget.log, [(id(child), "set_visible", False) for child in hidden])
+        self.ui.update(self.views["session-expired"])
+        self.assertTrue(activity.visible)
+        self.assertFalse(self.ui.items["problems"].visible)
 
     def test_activation_names_the_slot(self):
         self.ui.items["primary1"].handlers[0](self.ui.items["primary1"])

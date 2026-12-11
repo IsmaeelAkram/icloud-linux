@@ -172,20 +172,43 @@ What they do:
 
 ## Menu Bar Icon
 
-An optional icon in the top bar shows what iCloud Drive is doing: up to date, syncing, stopped, sign-in needed, offline, and so on. Its menu says what's going on and offers what helps:
+An optional icon in the top bar shows what iCloud Drive is doing: up to date, syncing, stopped, sign-in needed, offline, and so on. Its menu says what's going on, which files are moving, and offers what helps:
 
 ```
-iCloud session expired
-Since 14:02 · downloaded files still open; edits stay on this computer
-Reconnect (restarts iCloud Drive; usually fixes this)
-Sign In Again…
+Syncing 107 items
+Signed in · last checked 14 min ago
+──
+↑ Uploading budget.xlsx — Documents/Finance · 12 s
+↓ Downloading IMG_0042.jpg — Photos/2025 · 3 s
+↓ slides.key — Work · an app is waiting for this file
+105 downloads waiting · 12 done · 1 change waiting to upload
+Checking iCloud for changes (you asked): 340 of ~2,030 folders
+──
+Problems (1) ▸
+    Couldn't download big.mov — Videos · iCloud didn't respond · 4 tries since 10:05
+Recent Activity ▸
+    ↑ Uploaded report.pdf — Documents · 2 min ago
+    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, …) · 31 min ago
 ──
 Open iCloud Drive Folder
-Check iCloud for Changes Now
+Checking for Changes…
 View Log…
+Restart iCloud Drive
 ──
 Quit Status Icon
 ```
+
+When something needs doing, the fix comes right under the headline: for example **Reconnect** and **Sign In Again…** after the iCloud session expired.
+
+What the rows in the middle mean (none of them can be clicked, so the menu never starts a download):
+
+- **Files being synced:** up to three, then "N more". A download that waits says why: an app opened the file, or it waits behind another download (downloads run one at a time).
+- **The queue line:** downloads waiting, background downloads done, and local changes waiting to upload.
+- **The check line:** shows while a check you asked for runs, with an estimate from the last check's folder count. Scheduled checks show on the second line instead.
+- **Problems:** up to eight items that failed recently, with the reason and how often it was tried. For uploads, your copy on this computer is safe. While a sign-in, network, iCloud or disk problem explains every failure, the menu says that instead of listing files.
+- **Recent Activity:** the last ten uploads, downloads, deletes, moves and changes found on iCloud. When iCloud Drive is stopped, it shows the last known activity and how many changes will upload when it starts.
+
+The actions:
 
 - **Open iCloud Drive Folder** (also a middle-click on the icon) opens the folder in your file manager.
 - **Check iCloud for Changes Now** does what `./icloudctl refresh` does: uploads pending changes, then checks iCloud.
@@ -240,7 +263,7 @@ Troubleshooting:
 - **It says "Status icon hit an error".** See `./icloudctl tray logs`; the icon keeps running and recovers on its own when it can.
 - `./icloudctl doctor` also checks the icon: whether it is on, its dependencies, the panel, and that both units point at this checkout.
 
-Privacy: the menu can show iCloud file names (for example a download that is stuck), so keep that in mind when you share your screen. The icon reads only `status.json` and systemd's view of the service; it never reads `config.yaml`, your cookies or the log.
+Privacy: the menu shows iCloud file names (files being synced, problems and recent activity), so keep that in mind when you share your screen. The icon reads only `status.json` and systemd's view of the service; it never reads `config.yaml`, your cookies or the log.
 
 ## Status File
 
