@@ -20,6 +20,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 import fuse
+import pyicloud.exceptions
 import yaml
 from fuse import Fuse
 from pyicloud import PyiCloudService
@@ -31,6 +32,12 @@ from pyicloud.exceptions import (
     PyiCloudFailedLoginException,
 )
 from pyicloud.services.drive import DriveNode
+
+try:  # Both ship with pyicloud; classify_icloud_error() copes without them.
+    import requests.exceptions as requests_exceptions
+    import urllib3.exceptions as urllib3_exceptions
+except ImportError:
+    requests_exceptions = urllib3_exceptions = None
 
 
 if not hasattr(fuse, "__version__"):
@@ -92,6 +99,100 @@ def path_allowed(path, sync_paths, exclude_paths):
         prefix == "/" or path == prefix or path.startswith(prefix + "/")
         for prefix in sync_paths
     )
+
+
+def _exception_types(module, *names):
+    """Return the named exception classes that *module* defines, skipping missing ones."""
+    found = (getattr(module, name, None) for name in names)
+    return tuple(cls for cls in found if isinstance(cls, type))
+
+
+# PyiCloudAccountLockedException subclasses PyiCloudFailedLoginException.
+_AUTH_ERRORS = (
+    PyiCloud2FARequiredException,
+    PyiCloud2SARequiredException,
+    PyiCloudAuthRequiredException,
+    PyiCloudFailedLoginException,
+)
+# Older pyicloud releases do not define every class looked up here.
+_TERMS_ERRORS = _exception_types(pyicloud.exceptions, "PyiCloudAcceptTermsException")
+# PyiCloudConnectionException subclasses PyiCloudAPIResponseException, so this
+# check has to run before the status-code rules. The builtin TimeoutError is
+# left out: since Python 3.11 it is also what a concurrent.futures wait raises.
+_NETWORK_ERRORS = (
+    _exception_types(pyicloud.exceptions, "PyiCloudConnectionException")
+    + _exception_types(requests_exceptions, "ConnectionError", "Timeout")
+    + _exception_types(urllib3_exceptions, "HTTPError")
+    + (ConnectionError,)
+)
+
+
+def _error_status_code(exc):
+    """Return the numeric status code pyicloud attached to *exc*, or None."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        return int(code)
+    if isinstance(code, str) and code.strip().isdigit():
+        return int(code)
+    return None
+
+
+def _classify_one(exc):
+    """Return the classify_icloud_error() category of *exc*, ignoring its cause.
+
+    An expired web session arrives as a generic PyiCloudAPIResponseException
+    with code 421 (or 450), not as a typed exception. pyicloud gives 409 and
+    500 the same "Authentication required for Account." reason, but those
+    also mean a deleted document or a transient server error, so only the
+    code and the missing-token message count as auth.
+    """
+    if isinstance(exc, _AUTH_ERRORS):
+        return "auth"
+    if isinstance(exc, _TERMS_ERRORS):
+        return "terms"
+    if isinstance(exc, _NETWORK_ERRORS):
+        return "network"
+    code = _error_status_code(exc)
+    message = str(exc).lower()
+    if code in (421, 450) or "x-apple-webauth-token" in message:
+        return "auth"
+    if code in (429, 503) or "throttl" in message:
+        return "throttled"
+    if (code is not None and code >= 500) or "<html" in message or "<!doctype html" in message:
+        return "server"
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "disk"
+    if isinstance(exc, ImportError) or "could not find a suitable tls ca certificate bundle" in message:
+        return "environment"
+    return "other"
+
+
+def classify_icloud_error(exc):
+    """Sort an error from an iCloud request into a coarse category.
+
+    Returns "auth", "terms", "network", "throttled", "server", "disk",
+    "environment" or "other". An error that is "other" by itself but was
+    raised from another one ("raise ... from exc") gets the category of that
+    cause, so wrappers such as pyicloud's "Request failed to iCloud" keep the
+    reason underneath. The implicit __context__ is not followed: it is set for
+    any error raised while another one was being handled, related or not.
+    """
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        category = _classify_one(exc)
+        if category != "other":
+            return category
+        exc = getattr(exc, "__cause__", None)
+    return "other"
+
+
+def _error_summary(exc, limit=200):
+    """Return *exc* as one line, without any JSON or HTML body pyicloud appended."""
+    text = " ".join(str(exc).split())
+    for marker in ("{", "<"):
+        text = text.split(marker, 1)[0]
+    return text.rstrip(" :")[:limit] or type(exc).__name__
 
 
 class Stat(fuse.Stat):
@@ -824,6 +925,13 @@ class ICloudSyncEngine:
         self.hydration_total = 0
         self.hydration_completed = 0
         self.hydration_progress_lock = threading.Lock()
+        # Session health, shared by the sync threads and FUSE threads. The
+        # monotonic twin orders the expiry against request start times.
+        self.api_state_lock = threading.Lock()
+        self.auth_expired_since = None
+        self.auth_expired_since_mono = None
+        self.last_api_ok_at = None
+        self.environment_error = None
         # Reentrant: shutdown() runs on the main thread from three places (the
         # finally: after fs.main(), the atexit hook, and the SIGTERM/SIGINT
         # handler). Python runs signal handlers on the main thread, so a signal
@@ -1057,12 +1165,14 @@ class ICloudSyncEngine:
                     entry.get("remote_zone"),
                     entry.get("size"),
                 )
+                request_started = time.monotonic()
                 node = self._node_from_entry(entry)
                 with closing(node.open(stream=True)) as response:
                     self.mirror.write_atomic_stream(path, response.raw, entry["mtime"])
             stats = self.mirror.stat_local(path)
             checksum = self.mirror.file_sha256(path)
             self.state.mark_hydrated(path, checksum, stats.st_size, int(stats.st_mtime))
+            self._note_api_ok(request_started)
             self._log_sync("hydrate-complete", level=logging.INFO, path=path, source="remote", size=stats.st_size)
 
     def revalidate_file(self, path):
@@ -1210,6 +1320,7 @@ class ICloudSyncEngine:
                 raise CrawlAborted("stopping")
             node, path = queue.popleft()
             scanned_folders += 1
+            listing_started = time.monotonic()
             try:
                 future = crawl_executor.submit(node.get_children, True)
                 children = future.result(timeout=FOLDER_TIMEOUT)
@@ -1226,11 +1337,19 @@ class ICloudSyncEngine:
                 )
                 continue
             except Exception as exc:
+                category = self._note_api_error(exc, "enumerate", path)
                 if path == "/":
                     raise RemoteCrawlError(f"Could not list the iCloud Drive root: {exc}") from exc
+                if category in ("auth", "terms", "environment") and self.has_persistent_cache():
+                    # Every remaining listing would fail the same way. Abort so
+                    # nothing from this partial crawl is applied. A first crawl
+                    # (empty cache) has nothing to protect and keeps going:
+                    # an error escaping start() would stop the driver.
+                    raise
                 failed_folders.append(path)
                 self.logger.error("Failed to enumerate %s: %s", path, exc)
                 continue
+            self._note_api_ok(listing_started)
 
             for child in children:
                 child_path = "/" + child.name if path == "/" else path.rstrip("/") + "/" + child.name
@@ -1537,22 +1656,85 @@ class ICloudSyncEngine:
     def _retry_delay_for_attempt(self, attempt):
         return min(300, 5 * (2 ** max(0, attempt - 1)))
 
-    def _is_auth_error(self, exc):
-        if isinstance(
-            exc,
-            (
-                PyiCloud2FARequiredException,
-                PyiCloud2SARequiredException,
-                PyiCloudAuthRequiredException,
-                PyiCloudFailedLoginException,
-            ),
-        ):
-            return True
-        return False
+    def _note_api_error(self, exc, op, path=None):
+        """Classify a failed iCloud request and record session-wide problems.
+
+        Returns the classify_icloud_error() category. Never raises: it runs in
+        except blocks on the sync threads and on FUSE threads.
+        """
+        try:
+            category = classify_icloud_error(exc)
+            where = op if path is None else "%s %s" % (op, path)
+            if category in ("auth", "terms"):
+                with self.api_state_lock:
+                    newly_expired = self.auth_expired_since is None
+                    if newly_expired:
+                        self.auth_expired_since = time.time()
+                        self.auth_expired_since_mono = time.monotonic()
+                if newly_expired:
+                    self.logger.warning(
+                        "iCloud session expired (%s during %s): downloads and uploads are paused "
+                        "until it is valid again. Run './icloudctl auth' then './icloudctl restart'.",
+                        _error_summary(exc),
+                        where,
+                    )
+            elif category == "environment":
+                summary = _error_summary(exc)
+                with self.api_state_lock:
+                    newly_broken = self.environment_error is None
+                    if newly_broken:
+                        self.environment_error = summary
+                if newly_broken:
+                    self.logger.warning(
+                        "iCloud requests are failing because this program's files changed while it "
+                        "was running (%s during %s). Restart the service with './icloudctl restart'; "
+                        "if the checkout was moved, run './icloudctl init' from its new location first.",
+                        summary,
+                        where,
+                    )
+            return category
+        except Exception:
+            return "other"
+
+    def _note_api_ok(self, started_mono):
+        """Record a successful iCloud request that started at *started_mono*.
+
+        Only a request that started after the session was marked expired clears
+        the mark; one that was already in flight proves nothing. FUSE threads
+        call this while holding a path lock, so warmup resumes on its own thread.
+        """
+        with self.api_state_lock:
+            self.last_api_ok_at = time.time()
+            expired_mono = self.auth_expired_since_mono
+            if expired_mono is None or started_mono <= expired_mono:
+                return
+            self.auth_expired_since = None
+            self.auth_expired_since_mono = None
+        self.logger.info("iCloud session is valid again")
+        if self.warmup_mode == "background" and not self.stop_event.is_set():
+            try:
+                threading.Thread(
+                    target=self._schedule_all_unhydrated,
+                    name="icloud-warmup-resume",
+                    daemon=True,
+                ).start()
+            except Exception as exc:
+                # Don't turn the request that just succeeded into a failure.
+                self.logger.error("Could not resume background cache warmup: %s", exc)
 
     def _download_job(self, path):
         retry_delay = None
+        paused = False
         try:
+            if self.auth_expired_since is not None:
+                # Not counted as an attempt. The path is scheduled again by the
+                # warmup resume in _note_api_ok(), by the next refresh, or at
+                # the next start. With auto_sync off no refresh runs on a timer,
+                # so only an open that downloads a file or 'icloudctl sync' can
+                # show that the session works again.
+                paused = True
+                self._log_sync("download-paused", level=logging.DEBUG, path=path)
+                return
             self.ensure_local_file(path)
             with self.downloads_lock:
                 self.download_retry_attempts.pop(path, None)
@@ -1568,10 +1750,11 @@ class ICloudSyncEngine:
                     total,
                 )
         except Exception as exc:
-            if self._is_auth_error(exc):
-                self.logger.error(
-                    "Warmup download blocked by expired iCloud authentication for %s: %s. "
-                    "Run './icloudctl auth' and then './icloudctl restart'.",
+            if self._note_api_error(exc, "download", path) in ("auth", "terms"):
+                # _note_api_error() already logged the one warning for this expiry.
+                paused = True
+                self.logger.debug(
+                    "Warmup download blocked by expired iCloud authentication for %s: %s",
                     path,
                     exc,
                 )
@@ -1595,12 +1778,17 @@ class ICloudSyncEngine:
                 self.download_retry_timers.pop(path, None)
             if retry_delay is not None:
                 self._schedule_download_with_delay(path, retry_delay)
+            elif paused and self.auth_expired_since is None:
+                # The session came back while this job was stopping. Warmup's
+                # resume may have skipped the path as still scheduled.
+                self._schedule_download(path)
 
     def _upload_loop(self):
         while not self.stop_event.wait(self.upload_interval_seconds):
             try:
                 self.sync_dirty_entries()
             except Exception as exc:
+                self._note_api_error(exc, "upload")
                 self.logger.error("Upload loop failed: %s", exc)
 
     def request_remote_refresh(self):
@@ -1623,6 +1811,7 @@ class ICloudSyncEngine:
         except CrawlAborted as exc:
             self.logger.info("Remote refresh stopped (%s): %s", reason, exc)
         except Exception as exc:
+            self._note_api_error(exc, "refresh")
             self.logger.error("Remote refresh failed (%s): %s", reason, exc)
 
     def _refresh_loop(self):
@@ -1645,6 +1834,10 @@ class ICloudSyncEngine:
         if not dirty_entries:
             return
 
+        if self.auth_expired_since is not None:
+            self._log_sync("dirty-scan-paused", level=logging.DEBUG, dirty_count=len(dirty_entries))
+            return
+
         self._log_sync("dirty-scan", dirty_count=len(dirty_entries))
 
         tombstones = sorted(
@@ -1657,10 +1850,18 @@ class ICloudSyncEngine:
             key=lambda entry: (entry["type"] != "folder", entry["path"].count("/"), entry["path"]),
         )
 
+        # Checked again before each entry: once one request finds the session
+        # expired, the rest of the pass would fail the same way.
         for entry in tombstones:
+            if self.auth_expired_since is not None:
+                self._log_sync("dirty-scan-paused", level=logging.DEBUG, path=entry["path"])
+                return
             self._sync_tombstone(entry)
 
         for entry in regular:
+            if self.auth_expired_since is not None:
+                self._log_sync("dirty-scan-paused", level=logging.DEBUG, path=entry["path"])
+                return
             fresh = self.state.get_entry(entry["path"])
             if fresh is None or fresh["tombstone"] or not fresh["dirty"]:
                 continue
@@ -1679,6 +1880,7 @@ class ICloudSyncEngine:
                 # deleting permanently.
                 node.move_to_trash()
             except Exception as exc:
+                self._note_api_error(exc, "delete", entry["path"])
                 self.logger.error("Failed moving remote path %s to iCloud trash: %s", entry["path"], exc)
                 return
         self.state.remove_subtree(entry["path"])
@@ -1708,6 +1910,7 @@ class ICloudSyncEngine:
             self.state.mark_synced_subtree(entry["path"])
             self._log_sync("directory-sync-complete", path=entry["path"])
         except Exception as exc:
+            self._note_api_error(exc, "folder", entry["path"])
             self.logger.error("Failed syncing directory %s: %s", entry["path"], exc)
 
     def _sync_file(self, entry):
@@ -1739,16 +1942,19 @@ class ICloudSyncEngine:
                 except Exception:
                     pass
 
+            upload_started = time.monotonic()
             with open(self.mirror.local_path(entry["path"]), "rb") as handle:
                 parent_node.upload(
                     NamedFileStream(handle, os.path.basename(entry["path"]))
                 )
+            self._note_api_ok(upload_started)
 
             meta = self._refresh_child_meta(os.path.dirname(entry["path"]) or "/", os.path.basename(entry["path"]))
             checksum = self.mirror.file_sha256(entry["path"])
             self.state.mark_clean(entry["path"], meta, checksum)
             self._log_sync("file-sync-complete", path=entry["path"], size=meta.get("size"))
         except Exception as exc:
+            self._note_api_error(exc, "upload", entry["path"])
             self.logger.error("Failed syncing file %s: %s", entry["path"], exc)
 
     def _sync_move_or_rename(self, entry):
@@ -2081,6 +2287,11 @@ class ICloudFS(Fuse):
         )
         return False
 
+    def _note_api_error(self, exc, op, path):
+        """Let the sync engine, if there is one, track session-wide iCloud failures."""
+        if self.sync_engine is not None:
+            self.sync_engine._note_api_error(exc, op, path)
+
     def shutdown(self):
         if self.sync_engine is not None:
             self.sync_engine.shutdown()
@@ -2315,6 +2526,7 @@ class ICloudFS(Fuse):
             try:
                 self.sync_engine.ensure_local_file(path)
             except Exception as exc:
+                self._note_api_error(exc, "open", path)
                 self.logger.error("Failed hydrating on open for %s: %s", path, exc)
                 return -errno.EIO
         return 0
@@ -2371,6 +2583,7 @@ class ICloudFS(Fuse):
             self._log_file_op("read", path, level=logging.DEBUG, size=size, offset=offset)
             return self.mirror.read(path, size, offset)
         except Exception as exc:
+            self._note_api_error(exc, "read", path)
             self.logger.error("Error reading %s: %s", path, exc)
             return -errno.EIO
 
@@ -2389,6 +2602,7 @@ class ICloudFS(Fuse):
             try:
                 self.sync_engine.ensure_local_file(path)
             except Exception as exc:
+                self._note_api_error(exc, "write", path)
                 self.logger.error("Failed hydrating before write %s: %s", path, exc)
                 return -errno.EIO
 
@@ -2576,6 +2790,7 @@ class ICloudFS(Fuse):
             try:
                 self.sync_engine.ensure_local_file(path)
             except Exception as exc:
+                self._note_api_error(exc, "truncate", path)
                 self.logger.error("Failed hydrating before truncate %s: %s", path, exc)
                 return -errno.EIO
 
