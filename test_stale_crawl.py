@@ -70,6 +70,7 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
     def test_file_deleted_during_crawl_does_not_come_back(self):
         self.add_local_entry("/gone.md", "file", "old", dirty=True)
         self.begin_crawl()
+        self.state.mark_tombstone("/gone.md")
         self.engine._sync_tombstone(self.state.get_entry("/gone.md"))
 
         self.apply(meta("/gone.md", "old"))
@@ -80,6 +81,7 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
         self.add_local_entry("/dir", "folder", "dir-id", dirty=True)
         self.add_local_entry("/dir/a.md", "file", "a-id")
         self.begin_crawl()
+        self.state.mark_tombstone("/dir")
         self.engine._sync_tombstone(self.state.get_entry("/dir"))
 
         self.apply(meta("/dir", "dir-id", "folder", 0), meta("/dir/a.md", "a-id"))

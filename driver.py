@@ -370,6 +370,9 @@ class SyncState:
         self.db_path = db_path
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
         self.lock = threading.RLock()
+        # What the latest items moved to the local trash were: trash path ->
+        # their entries, the moved item first. Only a quick undo needs them.
+        self.trashed_entries = {}
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._init_db()
@@ -655,6 +658,38 @@ class SyncState:
             )
             self.conn.commit()
 
+    def finish_delete(self, deleted, with_contents=True):
+        """Forget *deleted*, a tombstone whose iCloud item is now in iCloud's trash.
+
+        It may have been restored or created again while iCloud was working on
+        that. Whatever is there now is kept, and what still points into the
+        trashed item becomes new, so that it is uploaded again. Returns the
+        paths that were kept.
+        """
+        remote_id = deleted["remote_drivewsid"]
+        old_root = (deleted.get("synced_path") or deleted["path"]).rstrip("/")
+        with self.lock:
+            # An undone delete may also have been renamed since.
+            current = self.get_entry_by_remote_id(remote_id) if remote_id else None
+            if current is None or current["tombstone"]:
+                current = self.get_entry(deleted["path"])
+            if current is None:
+                return []
+            if current["tombstone"]:
+                if with_contents:
+                    self.remove_subtree(current["path"])
+                else:
+                    self.remove_entry(current["path"])
+                return []
+            kept = [entry for entry in self._fetch_subtree(current["path"]) if not entry["tombstone"]]
+            for entry in kept:
+                synced_path = entry["synced_path"] or ""
+                if entry["remote_drivewsid"] and (
+                    entry["remote_drivewsid"] == remote_id or synced_path.startswith(old_root + "/")
+                ):
+                    self.clear_remote_identity(entry["path"])
+            return [entry["path"] for entry in kept]
+
     def rename_tree(self, oldpath, newpath, root_dirty=True, update_synced=False):
         entries = self._fetch_subtree(oldpath)
         if not entries:
@@ -773,6 +808,25 @@ class SyncState:
                     """,
                     (updated, updated_parent, current),
                 )
+            self.conn.commit()
+
+    def note_remote_moved(self, path, old, new):
+        """Record that iCloud now has the item at *path*, and what is in it, at *new* instead of *old*."""
+        with self.lock:
+            for entry in self._fetch_subtree(path):
+                synced_path = entry["synced_path"] or ""
+                if synced_path == old or synced_path.startswith(old.rstrip("/") + "/"):
+                    self.conn.execute(
+                        "UPDATE entries SET synced_path = ? WHERE path = ?",
+                        (new + synced_path[len(old):], entry["path"]),
+                    )
+            self.conn.commit()
+
+    def set_remote_etag(self, remote_drivewsid, etag):
+        with self.lock:
+            self.conn.execute(
+                "UPDATE entries SET remote_etag = ? WHERE remote_drivewsid = ?", (etag, remote_drivewsid)
+            )
             self.conn.commit()
 
     def clear_remote_identity(self, path):
@@ -1265,6 +1319,35 @@ class ICloudSyncEngine:
         if forgotten:
             self.logger.info("Stopped syncing %s entries under local desktop trash", forgotten)
 
+    def _report_untracked(self, tracked):
+        """Log what is in the mirror but not in the sync state, which nothing would ever upload.
+
+        It is only reported: the user may have meant to delete it.
+        """
+        found = []
+
+        def look_in(folder):
+            for name in self.mirror.listdir(folder):
+                path = folder.rstrip("/") + "/" + name
+                if not self._path_allowed(path):
+                    continue
+                if path not in tracked:
+                    found.append(path)
+                elif self.mirror.is_dir(path) and not os.path.islink(self.mirror.local_path(path)):
+                    look_in(path)
+
+        try:
+            look_in("/")
+        except OSError as exc:
+            self.logger.warning("Could not look for items that are not being synced: %s", exc)
+        if found:
+            self.logger.warning(
+                "%s items in the iCloud folder are not being synced (copy them to a new name to upload them): %s",
+                len(found),
+                ", ".join(found[:20]),
+            )
+        return found
+
     def _reconcile_persistent_cache(self):
         self._forget_desktop_trash_entries()
         entries = self.state.list_entries()
@@ -1329,6 +1412,7 @@ class ICloudSyncEngine:
             recreated_dirs,
             missing_files,
         )
+        self._report_untracked({entry["path"] for entry in entries})
 
     def _is_directory_type(self, node_type):
         return (node_type or "").lower() in DIRECTORY_NODE_TYPES
@@ -1834,11 +1918,23 @@ class ICloudSyncEngine:
         if existing is not None:
             if not existing["dirty"] and existing["path"] != meta["path"] and synced_since(existing):
                 return "moved"
+            if (
+                existing["path"] != meta["path"]
+                and existing["synced_path"] == meta["path"]
+                and (not existing["dirty"] or self._is_directory_type(existing["type"]))
+            ):
+                # It, or a folder it is in, was moved here, and that has yet to
+                # be sent. A file with changes of its own can be a conflict.
+                return "moved-here"
             return None
         parent = os.path.dirname(meta["path"])
         while parent and parent != "/":
             if parent in skipped_dirs:
                 return "parent-moved-or-deleted"
+            above = self.state.get_entry(parent)
+            if above and above["tombstone"]:
+                # Deleted here, and that delete has yet to be sent.
+                return "parent-deleted-here"
             parent = os.path.dirname(parent)
         path_entry = self.state.get_entry(meta["path"])
         if path_entry and not path_entry["dirty"] and path_entry["remote_drivewsid"] and synced_since(path_entry):
@@ -1941,11 +2037,13 @@ class ICloudSyncEngine:
                     # Deleted here too, so there is nothing to upload. Clearing
                     # its remote identity would turn it into a new item instead.
                     self.logger.info("Deleted both locally and remotely: %s", entry["path"])
-                    self.state.remove_entry(entry["path"])
+                    self.state.finish_delete(entry, with_contents=False)
                     continue
                 self.logger.warning("Remote deleted dirty path %s; keeping local copy for upload", entry["path"])
                 self.state.clear_remote_identity(entry["path"])
                 applied["detached"] += 1
+                continue
+            if self._is_syncing(entry["path"]):
                 continue
             synced_at = entry.get("last_synced_at")
             if (
@@ -2615,7 +2713,7 @@ class ICloudSyncEngine:
                 or entry["dirty"]
                 or entry["tombstone"]
                 or not entry["remote_drivewsid"]
-                or path in self.syncing_paths
+                or self._is_syncing(path)
                 or (entry["last_synced_at"] or 0) >= int(listed_at)
                 or self.listed_at.get(entry["remote_drivewsid"], 0) >= listed_at
             ):
@@ -2676,7 +2774,55 @@ class ICloudSyncEngine:
             else:
                 self._sync_file(fresh)
 
+    def _delete_undone(self, entry):
+        """Say whether the item that *entry* was to delete has been restored since."""
+        if not entry["remote_drivewsid"]:
+            return False
+        current = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
+        return current is not None and not current["tombstone"]
+
+    def _is_syncing(self, path):
+        """Say whether *path*, or a folder it is in, is being uploaded or deleted right now."""
+        return any(path == busy or path.startswith(busy + "/") for busy in list(self.syncing_paths))
+
     def _sync_tombstone(self, entry):
+        with self._syncing(entry["path"]):
+            self._sync_tombstone_now(entry)
+
+    def _failed_delete_worked(self, entry):
+        """Say whether a delete that failed, for example by timing out, may have reached iCloud."""
+        try:
+            data = self.drive.get_node_data(entry["remote_drivewsid"], entry.get("remote_shareid"))
+        except Exception:
+            return True
+        return self._answer_says_gone(data) or not data.get("drivewsid")
+
+    def _send_change(self, node, what, send, is_done=lambda item: False, insist=True):
+        """Delete, move or rename *node* with *send*; raise if iCloud refuses.
+
+        iCloud answers 200 even then, with the reason in the item's status. It
+        is ETAG_CONFLICT when the item changed since it was last listed, which
+        for a folder only takes a file being added. Unless *insist* is False,
+        send it again with the current etag then. Leaves the latest etag in
+        *node*, and returns whether iCloud gave one.
+        """
+        for attempt in range(3):
+            answer = send()
+            items = answer.get("items") if isinstance(answer, dict) else None
+            item = items[0] if items else {}
+            status = item.get("status") or "OK"
+            if item.get("etag"):
+                node.data["etag"] = item["etag"]
+            if status == "OK" or is_done(item):
+                return bool(item.get("etag"))
+            if not insist or status != "ETAG_CONFLICT" or not item.get("etag"):
+                break
+        raise RuntimeError("iCloud refused to %s it (%s)" % (what, status))
+
+    def _sync_tombstone_now(self, entry):
+        if self._delete_undone(entry):
+            self._log_sync("delete-undone", path=entry["path"])
+            return
         self._log_sync("delete-start", path=entry["path"], remote=bool(entry["remote_drivewsid"]))
         if entry["remote_drivewsid"]:
             try:
@@ -2684,14 +2830,22 @@ class ICloudSyncEngine:
                 # Move to iCloud Drive's "Recently Deleted" (recoverable for
                 # ~30 days, like deleting on a Mac or iCloud.com) rather than
                 # deleting permanently.
-                node.move_to_trash()
+                self._send_change(node, "delete", node.move_to_trash, is_done=self._answer_says_gone)
                 self._retire_remote_id(entry["remote_drivewsid"])
             except Exception as exc:
                 self._note_api_error(exc, "delete", entry["path"])
                 self.logger.error("Failed moving remote path %s to iCloud trash: %s", entry["path"], exc)
+                # A delete is simply tried again, but one undone meanwhile
+                # isn't. If it did reach iCloud, the restored item has to be
+                # uploaded, or it would soon be removed here as well.
+                if self._delete_undone(entry) and self._failed_delete_worked(entry):
+                    self._retire_remote_id(entry["remote_drivewsid"])
+                    self.state.finish_delete(entry)
                 return
-        self.state.remove_subtree(entry["path"])
+        kept = self.state.finish_delete(entry)
         self._log_sync("delete-complete", path=entry["path"])
+        if kept:
+            self._log_sync("restored-during-delete", path=kept[0], entries=len(kept))
 
     def _sync_directory(self, entry):
         with self._syncing(entry["path"]):
@@ -2784,17 +2938,33 @@ class ICloudSyncEngine:
 
         self._log_sync("move-start", path=synced_path, target_path=entry["path"])
         node = self._node_from_entry(entry)
+        # A moved file is uploaded again next, replacing the one on iCloud. If
+        # that changed, leave it: the next check makes it a conflict and keeps both.
+        insist = self._is_directory_type(entry["type"])
         if old_parent != new_parent:
             destination = self._remote_node_for_path(new_parent)
             if destination is None:
                 raise RuntimeError(f"Remote parent not available for {new_parent}")
-            self.drive.move_nodes_to_node([node], destination)
-            node = self._refresh_node_by_id(
-                entry["remote_drivewsid"],
-                entry.get("remote_shareid"),
-            )
+            if self._send_change(
+                node,
+                "move",
+                lambda: self.drive.move_nodes_to_node([node], destination),
+                insist=insist,
+            ):
+                self.state.set_remote_etag(entry["remote_drivewsid"], node.data["etag"])
+            else:
+                node = self._refresh_node_by_id(
+                    entry["remote_drivewsid"],
+                    entry.get("remote_shareid"),
+                )
+            if old_name != new_name:
+                # If the rename fails, only that is left to do.
+                self.state.note_remote_moved(
+                    entry["path"], synced_path, normalize_icloud_path(new_parent + "/" + old_name)
+                )
         if old_name != new_name:
-            node.rename(new_name)
+            if self._send_change(node, "rename", lambda: node.rename(new_name), insist=insist):
+                self.state.set_remote_etag(entry["remote_drivewsid"], node.data["etag"])
         self._log_sync("move-complete", path=synced_path, target_path=entry["path"])
 
     def _entry_allowed_to_sync(self, entry, warn=True):
@@ -2890,7 +3060,13 @@ class ICloudSyncEngine:
     def _entry_conflicts(self, entry, meta):
         return (
             (entry.get("synced_path") and entry["synced_path"] != meta["path"])
-            or (entry.get("remote_etag") and entry["remote_etag"] != meta["remote_etag"])
+            or (
+                entry.get("remote_etag")
+                and entry["remote_etag"] != meta["remote_etag"]
+                # A folder's changes with every file added to it, which is no
+                # reason to bring back a folder that was deleted here.
+                and not (entry["tombstone"] and self._is_directory_type(entry["type"]))
+            )
         )
 
     def _conflict_path(self, path):
@@ -2976,6 +3152,12 @@ class ICloudFS(Fuse):
             self.logger.error("Error in local-only %s for %s: %s", operation, path, exc)
             return -errno.EIO
 
+    @staticmethod
+    def _was_inside(entry, folder):
+        """Say whether *entry* is inside *folder* on iCloud too, not only moved there locally."""
+        folder_path = (folder.get("synced_path") or folder["path"]).rstrip("/")
+        return (entry.get("synced_path") or entry["path"]).startswith(folder_path + "/")
+
     def _move_into_local_trash(self, oldpath, newpath):
         if not self._is_authenticated():
             return -errno.EACCES
@@ -3021,6 +3203,9 @@ class ICloudFS(Fuse):
             if self.mirror.exists(newpath):
                 self.mirror.remove_tree(newpath)
             self.mirror.rename_path(oldpath, newpath)
+            # Read again: downloading recorded checksums.
+            subtree = self.state._fetch_subtree(normalize_icloud_path(oldpath))
+            self._remember_trashed(newpath, subtree)
             self.state.remove_subtree(normalize_icloud_path(oldpath))
             for item in tombstones:
                 self.state.upsert_entry({**item, "tombstone": True, "dirty": True})
@@ -3030,6 +3215,14 @@ class ICloudFS(Fuse):
         except Exception as exc:
             self.logger.error("Error moving %s to local trash %s: %s", oldpath, newpath, exc)
             return -errno.EIO
+
+    def _remember_trashed(self, trash_path, entries):
+        remembered = self.state.trashed_entries
+        with self.state.lock:
+            remembered.pop(trash_path, None)
+            remembered[trash_path] = entries
+            while len(remembered) > 20:
+                del remembered[next(iter(remembered))]
 
     def _restore_from_local_trash(self, oldpath, newpath):
         if not self._is_authenticated():
@@ -3048,6 +3241,9 @@ class ICloudFS(Fuse):
                     else:
                         self.state.remove_subtree(newpath)
             self.mirror.rename_path(oldpath, newpath)
+            with self.state.lock:
+                trashed = self.state.trashed_entries.pop(oldpath, [])
+            before = {entry["path"]: entry for entry in trashed if not entry["tombstone"]}
 
             restored = []
             root_local = self.mirror.local_path(newpath)
@@ -3064,44 +3260,81 @@ class ICloudFS(Fuse):
 
             for path, entry_type in restored:
                 stats = self.mirror.stat_local(path)
-                existing = self.state.get_entry(path)
-                if existing and existing["tombstone"] and existing["type"] == entry_type:
-                    # Restored before the remote delete synced (undo): cancel
-                    # the delete and treat the restored bytes as an update to
-                    # the same iCloud item.
-                    self.state.upsert_entry(
-                        {
-                            **existing,
-                            "tombstone": False,
-                            "dirty": True,
-                            "hydrated": True,
-                            "size": 0 if entry_type == "folder" else stats.st_size,
-                            "mtime": int(stats.st_mtime),
-                            "local_sha256": None if entry_type == "folder" else self.mirror.file_sha256(path),
-                        }
-                    )
-                    self.state.queue_op("update", path)
-                    continue
-                self.state.upsert_entry(
-                    {
-                        "path": path,
-                        "type": entry_type,
-                        "parent_path": os.path.dirname(path) or "/",
-                        "size": 0 if entry_type == "folder" else stats.st_size,
-                        "mtime": int(stats.st_mtime),
-                        "hydrated": True,
-                        "dirty": True,
-                        "tombstone": False,
-                        "local_sha256": None if entry_type == "folder" else self.mirror.file_sha256(path),
-                        "synced_path": None,
-                    }
-                )
-                self.state.queue_op("mkdir" if entry_type == "folder" else "create", path)
+                checksum = None if entry_type == "folder" else self.mirror.file_sha256(path)
+                # The uploader may be finishing the delete right now, so the
+                # entry must not change between reading and writing it.
+                with self.state.lock:
+                    self._track_restored(path, entry_type, stats, checksum, newpath, before)
             self._log_file_op("restore", oldpath, target_path=newpath, entries=len(restored))
             return 0
         except Exception as exc:
             self.logger.error("Error restoring %s from local trash to %s: %s", oldpath, newpath, exc)
             return -errno.EIO
+
+    def _track_restored(self, path, entry_type, stats, checksum, root, before):
+        """Track one item restored from the trash to *root* or below. The caller holds state.lock.
+
+        *before* has the entries that were trashed with it, by path.
+        """
+        existing = self.state.get_entry(path)
+        known = before.get(path)
+        if known and known["remote_drivewsid"] and known["type"] == entry_type:
+            # The entry whose delete would have taken this one along: its own,
+            # or its folder's (see _move_into_local_trash()).
+            deleted = existing if existing and existing["tombstone"] else None
+            if deleted is None and self._was_inside(known, before[root]):
+                deleted = self.state.get_entry(root)
+                known_id = before[root]["remote_drivewsid"]
+            else:
+                known_id = known["remote_drivewsid"]
+            if deleted and known_id and deleted["remote_drivewsid"] == known_id:
+                # That delete never reached iCloud, so the item is still
+                # there, and it is what it was before.
+                self.state.upsert_entry(
+                    {
+                        **known,
+                        "hydrated": True,
+                        "dirty": known["dirty"] or known["local_sha256"] != checksum,
+                        "size": 0 if entry_type == "folder" else stats.st_size,
+                        "mtime": int(stats.st_mtime),
+                        "local_sha256": checksum,
+                        # A crawl running now may have seen it deleted.
+                        "last_synced_at": int(time.time()),
+                    }
+                )
+                return
+        if existing and existing["tombstone"] and existing["type"] == entry_type:
+            # Restored before the remote delete synced (undo): cancel
+            # the delete and treat the restored bytes as an update to
+            # the same iCloud item.
+            self.state.upsert_entry(
+                {
+                    **existing,
+                    "tombstone": False,
+                    "dirty": True,
+                    "hydrated": True,
+                    "size": 0 if entry_type == "folder" else stats.st_size,
+                    "mtime": int(stats.st_mtime),
+                    "local_sha256": checksum,
+                }
+            )
+            self.state.queue_op("update", path)
+            return
+        self.state.upsert_entry(
+            {
+                "path": path,
+                "type": entry_type,
+                "parent_path": os.path.dirname(path) or "/",
+                "size": 0 if entry_type == "folder" else stats.st_size,
+                "mtime": int(stats.st_mtime),
+                "hydrated": True,
+                "dirty": True,
+                "tombstone": False,
+                "local_sha256": checksum,
+                "synced_path": None,
+            }
+        )
+        self.state.queue_op("mkdir" if entry_type == "folder" else "create", path)
 
     def _mutation_allowed(self, operation, *paths):
         if self.sync_engine is None:

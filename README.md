@@ -255,6 +255,7 @@ File managers such as GNOME Files, Dolphin and Thunar keep their trash in a `.Tr
 
 - It is never uploaded, and a `.Trash-*` folder in iCloud Drive is ignored.
 - Moving a file to the trash deletes it from iCloud Drive (into Recently Deleted) and keeps a copy in the local trash, so "Restore" in the file manager works as usual. A restored file is uploaded again as a new file.
+- You can undo a delete at any time, even while it is still being sent to iCloud. In that case iCloud has already moved its copy to Recently Deleted, and yours is uploaded again as a new file.
 - Emptying the trash only frees local disk space; it causes no network traffic.
 - If a file had not been downloaded yet, it is downloaded before it is moved to the trash, so the local copy is complete.
 - The local trash is per machine and is removed by `icloudctl clear-cache`. Recently Deleted in iCloud still has the files.
