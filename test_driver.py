@@ -753,6 +753,7 @@ class SyncEngineStartupTests(unittest.TestCase):
             upload_state["prefix"] = stream.read(5)
 
         parent_node = Mock()
+        parent_node.get_children.return_value = []
         parent_node.upload.side_effect = capture_upload
         self.engine._ensure_remote_parent = Mock(return_value=parent_node)
         self.engine.ensure_local_file = Mock()
@@ -1703,6 +1704,230 @@ class PendingMoveTests(DesktopTestCase):
         }
         self.engine._apply_listed(listed, int(time.time()) + 5)
         self.assertEqual(self._paths(), ["/new", "/new/a.txt"])
+
+
+class SavingFilesTests(DesktopTestCase):
+    """Saving a file updates the same iCloud file, however the program saves it."""
+
+    class Cloud:
+        """iCloud's top level folder: files that are listed, added and updated."""
+
+        data = {"docwsid": "root"}
+
+        def __init__(self):
+            self.files, self.added, self.during = {}, 0, lambda: None
+
+        def put(self, remote_id, name, body, version="v1"):
+            self.files[remote_id] = {"name": name, "body": body, "version": version}
+
+        def get_children(self, force=False):
+            return [self._node(remote_id) for remote_id in list(self.files)]
+
+        def _node(self, remote_id):
+            file = self.files[remote_id]
+            node = Mock(type="file")
+            node.name = file["name"]
+            node.data = {
+                "type": "FILE", "drivewsid": remote_id, "docwsid": "doc-" + remote_id, "zone": "z",
+                "etag": "x::" + file["version"], "size": len(file["body"]), "dateModified": "2026-12-12T00:00:00Z",
+            }
+            response = Mock()
+            response.iter_content.side_effect = lambda size: iter([file["body"]])
+            node.open.return_value = response
+            return node
+
+        def upload(self, stream):
+            body = stream.read()
+            self.during()
+            self.added += 1
+            names = {file["name"] for file in self.files.values()}
+            self.put("added-%d" % self.added, stream.name + (" 2" if stream.name in names else ""), body)
+
+        def update(self, parent, node, stream):
+            body = stream.read()
+            self.during()
+            file = self.files[node.data["drivewsid"]]
+            file.update(body=body, version=file["version"] + "+")
+
+    def setUp(self):
+        super().setUp()
+        self.cloud = self.api.drive.root = self.Cloud()
+        self.engine._upload_new_version = Mock(side_effect=self.cloud.update)
+        self.engine._node_from_entry = Mock(side_effect=self._node_for)
+        self._synced("/a.txt", b"old")
+
+    def _synced(self, path, body):
+        self._add_entry(path, content=body)
+        self.cloud.put("remote-" + path, path[1:], body)
+        self.state.upsert_entry({**self.state.get_entry(path), "remote_etag": "x::v1"})
+
+    def _node_for(self, entry):
+        remote_id = entry["remote_drivewsid"]
+        node = Mock(data={"drivewsid": remote_id})
+
+        def rename(name):
+            self.cloud.files[remote_id]["name"] = name
+            return {"items": [{"status": "OK", "etag": "x::" + self.cloud.files[remote_id]["version"]}]}
+
+        node.rename.side_effect = rename
+        node.move_to_trash.side_effect = lambda: self.cloud.files.pop(remote_id) and None
+        return node
+
+    def _write(self, path, body):
+        if not self.mirror.exists(path):
+            self.assertEqual(self.fs.create(path, 0o644), 0)
+        self.assertEqual(self.fs.truncate(path, 0) or 0, 0)
+        self.assertEqual(self.fs.write(path, body, 0), len(body))
+
+    def _sync(self):
+        self.engine.sync_dirty_entries()
+        self.assertEqual([call.args for call in self.engine.logger.error.call_args_list], [])
+
+    def _assert_cloud(self, **expected):
+        """*expected* maps ids to bodies; "a" is the original file."""
+        found = {("a" if key == "remote-/a.txt" else key): file["body"] for key, file in self.cloud.files.items()}
+        self.assertEqual(found, expected)
+        self.assertEqual(len(self.state.list_dirty_entries()), 0)
+
+    def _assert_same_file_updated(self):
+        self._sync()
+        self._assert_cloud(a=b"new")
+        self.assertEqual(self.cloud.files["remote-/a.txt"]["name"], "a.txt")
+        self.assertEqual([entry["path"] for entry in self.state.list_entries()], ["/a.txt"])
+        self.assertEqual(self.mirror.read("/a.txt", 10, 0), b"new")
+
+    def test_write_in_place(self):
+        self._write("/a.txt", b"new")
+        self._assert_same_file_updated()
+
+    def test_temporary_file_renamed_over_it(self):
+        self._write("/a.tmp", b"new")
+        self.assertEqual(self.fs.rename("/a.tmp", "/a.txt"), 0)
+        self._assert_same_file_updated()
+
+    def test_temporary_file_that_was_uploaded_already(self):
+        self._write("/a.tmp", b"new")
+        self._sync()
+        self.assertEqual(self.fs.rename("/a.tmp", "/a.txt"), 0)
+        self._assert_same_file_updated()
+
+    def test_deleted_and_written_again(self):
+        self.fs.unlink("/a.txt")
+        self._write("/a.txt", b"new")
+        self._assert_same_file_updated()
+
+    def test_deleted_and_temporary_file_renamed(self):
+        self._write("/a.tmp", b"new")
+        self.fs.unlink("/a.txt")
+        self.assertEqual(self.fs.rename("/a.tmp", "/a.txt"), 0)
+        self._assert_same_file_updated()
+
+    def test_renamed_away_written_and_deleted(self):
+        self.fs.rename("/a.txt", "/a.txt~")
+        self._write("/a.txt", b"new")
+        self.fs.unlink("/a.txt~")
+        self._assert_same_file_updated()
+
+    def test_backup_that_is_kept(self):
+        self.fs.rename("/a.txt", "/a.txt~")
+        self._write("/a.txt", b"new")
+        self._sync()
+        self.assertEqual(
+            sorted((file["name"], file["body"]) for file in self.cloud.files.values()),
+            [("a.txt", b"new"), ("a.txt~", b"old")],
+        )
+
+    def test_numbered_backups_move_up_in_order(self):
+        self._synced("/a.1", b"one")
+        self.fs.rename("/a.1", "/a.2")
+        self.fs.rename("/a.txt", "/a.1")
+        self._write("/a.txt", b"new")
+        self._sync()
+        self.assertEqual(
+            sorted((file["name"], file["body"]) for file in self.cloud.files.values()),
+            [("a.1", b"old"), ("a.2", b"one"), ("a.txt", b"new")],
+        )
+
+    def test_failed_upload_leaves_the_old_version_on_icloud(self):
+        self._write("/a.txt", b"new")
+        self.engine._upload_new_version.side_effect = RuntimeError("500")
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.files["remote-/a.txt"]["body"], b"old")
+        self.assertTrue(self.state.get_entry("/a.txt")["dirty"])
+
+        self.engine._upload_new_version.side_effect = self.cloud.update
+        self.engine.logger.error.reset_mock()
+        self._assert_same_file_updated()
+
+    def test_upload_whose_answer_got_lost_makes_no_conflict(self):
+        self._write("/a.txt", b"new")
+        self.cloud.files["remote-/a.txt"].update(body=b"new", version="v2")
+        self._assert_same_file_updated()
+        self.engine._upload_new_version.assert_not_called()
+
+    def test_version_from_another_device_is_kept_too(self):
+        self._write("/a.txt", b"new")
+        self.cloud.files["remote-/a.txt"].update(body=b"theirs", version="v2")
+        self.engine.sync_dirty_entries()
+        self.engine.sync_dirty_entries()
+        self.assertEqual(sorted(file["body"] for file in self.cloud.files.values()), [b"new", b"theirs"])
+        self.assertEqual(self.cloud.files["remote-/a.txt"]["body"], b"theirs")
+
+    def test_new_file_whose_name_another_device_took(self):
+        self._write("/b.txt", b"mine")
+        self.cloud.put("theirs", "b.txt", b"other")
+        self.engine.sync_dirty_entries()
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.files["theirs"]["body"], b"other")
+        self.assertNotIn("b.txt 2", [file["name"] for file in self.cloud.files.values()])
+        self.assertIn(b"mine", [file["body"] for file in self.cloud.files.values()])
+
+    def test_rename_on_icloud_alone_is_no_new_version(self):
+        self._write("/a.txt", b"new")
+        self.state.set_remote_etag("remote-/a.txt", "other-structure::v1")
+        self._assert_same_file_updated()
+
+    def test_saved_again_during_the_upload(self):
+        self._write("/a.txt", b"first")
+        self.cloud.during = lambda: self._write("/a.txt", b"new")
+        self.engine.sync_dirty_entries()
+        self.assertTrue(self.state.get_entry("/a.txt")["dirty"])
+        self.cloud.during = lambda: None
+        self._assert_same_file_updated()
+
+    def test_rename_onto_a_folder(self):
+        self._add_entry("/full", "folder")
+        self._add_entry("/full/x")
+        self._add_entry("/dir", "folder")
+        self.assertEqual(self.fs.rename("/dir", "/full"), -errno.ENOTEMPTY)
+        self.assertEqual(self.fs.rename("/a.txt", "/dir"), -errno.EISDIR)
+        self.assertEqual(self.fs.rename("/dir", "/a.txt"), -errno.ENOTDIR)
+        self.assertEqual(self.fs.rename("/a.txt", "/a.txt"), 0)
+        self.assertTrue(self.mirror.exists("/full/x"))
+        self.assertEqual(self.mirror.read("/a.txt", 10, 0), b"old")
+
+    def test_request_that_updates_a_file(self):
+        del self.engine._upload_new_version
+        drive = self.api.drive
+        drive.params, drive._document_root = {"p": 1}, "https://docs"
+        drive._get_token_from_cookie.return_value = {"token": "t"}
+        drive._get_upload_contentws_url.return_value = ("unused", "https://content")
+        sent = {"fileChecksum": "c", "wrappingKey": "w", "referenceChecksum": "r", "size": 3, "receipt": "rc"}
+        answer = {"status": {"status_code": 0}, "results": [{"status": {"status_code": 0}}]}
+        for code in (0, 5):
+            answer["results"][0]["status"] = {"status_code": code, "error_message": "no"}
+            drive.session.post.side_effect = [
+                Mock(json=Mock(return_value={"singleFile": sent})), Mock(json=Mock(return_value=answer)),
+            ]
+            args = (self.cloud, self.cloud.get_children()[0], Mock())
+            if code:
+                self.assertRaises(RuntimeError, self.engine._upload_new_version, *args)
+            else:
+                self.engine._upload_new_version(*args)
+        call = drive.session.post.call_args
+        self.assertEqual(call.args[0], "https://docs/ws/z/update/documents")
+        self.assertEqual(call.kwargs["json"]["command"], "modify_file")
+        self.assertEqual(call.kwargs["json"]["document_id"], "doc-remote-/a.txt")
 
 
 class ICloudFSPathPolicyTests(unittest.TestCase):

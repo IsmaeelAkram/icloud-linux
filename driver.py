@@ -822,6 +822,61 @@ class SyncState:
                     )
             self.conn.commit()
 
+    REMOTE_IDENTITY = ("remote_drivewsid", "remote_docwsid", "remote_etag", "remote_zone", "remote_shareid")
+
+    def inherit_identity(self, entry):
+        """Let a new file take over the iCloud item of *entry*, which was saved over and is going away.
+
+        Editors replace a file in several steps, for example: rename the old
+        one, write a new one under its name, delete the old one. The new file
+        is the next version of the same item. Returns whether one took over.
+        """
+        with self.lock:
+            heir = self.get_entry(entry["synced_path"] or entry["path"])
+            if (
+                not entry["remote_drivewsid"]
+                or not heir
+                or heir["path"] == entry["path"]
+                or heir["type"] != "file"
+                or entry["type"] != "file"
+                or heir["tombstone"]
+                or heir["remote_drivewsid"]
+            ):
+                return False
+            identity = {key: entry[key] for key in self.REMOTE_IDENTITY}
+            self.remove_entry(entry["path"])
+            self.upsert_entry({**heir, **identity, "dirty": True, "synced_path": heir["path"]})
+            return True
+
+    def replace_file(self, oldpath, newpath, size, mtime, checksum):
+        """Record that the file at *oldpath* was renamed over the one at *newpath*.
+
+        *newpath* stays the same iCloud item, with new contents. A copy of
+        *oldpath* on iCloud has to be deleted.
+        """
+        with self.lock:
+            source, target = self.get_entry(oldpath), self.get_entry(newpath)
+            self.remove_entry(oldpath)
+            if not target["remote_drivewsid"]:
+                # Nothing to keep: the renamed file is the only iCloud item.
+                target = {**source, "path": newpath, "parent_path": target["parent_path"]}
+                source = {**source, "remote_drivewsid": None}
+            self.upsert_entry(
+                {
+                    **target,
+                    "type": "file",
+                    "size": size,
+                    "mtime": mtime,
+                    "hydrated": True,
+                    "dirty": True,
+                    "tombstone": False,
+                    "local_sha256": checksum,
+                }
+            )
+            if source["remote_drivewsid"] and not self.inherit_identity(source):
+                self.upsert_entry({**source, "dirty": True, "tombstone": True})
+                self.queue_op("delete", oldpath)
+
     def set_remote_etag(self, remote_drivewsid, etag):
         with self.lock:
             self.conn.execute(
@@ -1079,6 +1134,9 @@ class CrawlAborted(RuntimeError):
 class ICloudSyncEngine:
     # How long the remote crawl waits for one folder listing before skipping it.
     CRAWL_FOLDER_TIMEOUT_SECONDS = 60
+    # An upload whose remote parent folder is missing is skipped on every
+    # pass; this is how often that is logged per path.
+    UPLOAD_BLOCKED_LOG_SECONDS = 300
     # iCloud lists several folders per request. The crawl sends this many
     # requests at once, each for this many folders.
     CRAWL_PARALLEL_REQUESTS = 4
@@ -1164,6 +1222,7 @@ class ICloudSyncEngine:
         self.is_shutdown = False
         # PyiCloud downloads appear sensitive to concurrent use of one session.
         self.download_semaphore = threading.Semaphore(1)
+        self.upload_blocked_logged = {}
         # Open-time revalidation: when enabled, opening an already-hydrated,
         # clean file first asks iCloud for that file's parent folder listing
         # (one request) and re-downloads the file if the remote copy changed.
@@ -2754,6 +2813,8 @@ class ICloudSyncEngine:
             key=lambda entry: (entry["type"] != "folder", entry["path"].count("/"), entry["path"]),
         )
 
+        regular = self._moves_first(regular)
+
         # Checked again before each entry: once one request finds the session
         # expired, the rest of the pass would fail the same way.
         for entry in tombstones:
@@ -2773,6 +2834,30 @@ class ICloudSyncEngine:
                 self._sync_directory(fresh)
             else:
                 self._sync_file(fresh)
+
+    def _moves_first(self, entries):
+        """Put moved files before others, each after the one that has its new name on iCloud.
+
+        A name that is still taken makes iCloud add a number to the new one.
+        """
+        moved = {
+            entry["synced_path"]: entry
+            for entry in entries
+            if entry["type"] == "file"
+            and entry["remote_drivewsid"]
+            and entry["synced_path"]
+            and entry["synced_path"] != entry["path"]
+        }
+        ordered, waiting = [], dict(moved)
+        while waiting:
+            ready = [old for old, entry in waiting.items() if entry["path"] not in waiting]
+            # Files that swapped names have no right order.
+            for old in ready or [next(iter(waiting))]:
+                ordered.append(waiting.pop(old))
+        moved_paths = {entry["path"] for entry in ordered}
+        folders = [entry for entry in entries if entry["type"] == "folder"]
+        others = [entry for entry in entries if entry["type"] != "folder" and entry["path"] not in moved_paths]
+        return folders + ordered + others
 
     def _delete_undone(self, entry):
         """Say whether the item that *entry* was to delete has been restored since."""
@@ -2854,6 +2939,7 @@ class ICloudSyncEngine:
     def _sync_directory_now(self, entry):
         parent_node = self._ensure_remote_parent(entry["path"])
         if parent_node is None:
+            self._note_upload_blocked(entry["path"])
             return
 
         try:
@@ -2885,6 +2971,7 @@ class ICloudSyncEngine:
     def _sync_file_now(self, entry):
         parent_node = self._ensure_remote_parent(entry["path"])
         if parent_node is None:
+            self._note_upload_blocked(entry["path"])
             return
 
         try:
@@ -2905,27 +2992,143 @@ class ICloudSyncEngine:
                 self._sync_move_or_rename(entry)
                 entry = self.state.get_entry(entry["path"])
 
-            if entry["remote_drivewsid"]:
-                try:
-                    self._node_from_entry(entry).delete()
-                except Exception:
-                    pass
-                self._retire_remote_id(entry["remote_drivewsid"])
+            current = self._current_version(parent_node, entry)
+            if current is not None and self._changed_elsewhere(entry, current):
+                return
 
+            uploaded = self._file_version(entry["path"])
             upload_started = time.monotonic()
             with open(self.mirror.local_path(entry["path"]), "rb") as handle:
-                parent_node.upload(
-                    NamedFileStream(handle, os.path.basename(entry["path"]))
-                )
+                stream = NamedFileStream(handle, os.path.basename(entry["path"]))
+                if current is None:
+                    parent_node.upload(stream)
+                else:
+                    self._upload_new_version(parent_node, current, stream)
             self._note_api_ok(upload_started)
+            if current is None and entry["remote_drivewsid"]:
+                self._retire_remote_id(entry["remote_drivewsid"])
 
             meta = self._refresh_child_meta(os.path.dirname(entry["path"]) or "/", os.path.basename(entry["path"]))
             checksum = self.mirror.file_sha256(entry["path"])
             self.state.mark_clean(entry["path"], meta, checksum)
+            if self._file_version(entry["path"]) != uploaded:
+                # Saved again during the upload: that version is next.
+                self.state.mark_dirty(entry["path"])
             self._log_sync("file-sync-complete", path=entry["path"], size=meta.get("size"))
         except Exception as exc:
             self._note_api_error(exc, "upload", entry["path"])
             self.logger.error("Failed syncing file %s: %s", entry["path"], exc)
+
+    def _file_version(self, path):
+        stats = self.mirror.stat_local(path)
+        return stats.st_ino, stats.st_size, stats.st_mtime_ns
+
+    def _current_version(self, parent_node, entry):
+        """Return iCloud's node for the file *entry* is to update or collides with, or None."""
+        name = os.path.basename(entry["path"])
+        namesake = None
+        for child in parent_node.get_children(force=True):
+            if entry["remote_drivewsid"] and child.data["drivewsid"] == entry["remote_drivewsid"]:
+                return child
+            if child.name == name:
+                namesake = child
+        if namesake is not None:
+            owner = self.state.get_entry_by_remote_id(namesake.data["drivewsid"])
+            if owner and owner["path"] != entry["path"]:
+                raise RuntimeError("its name is still taken on iCloud, by a file that was moved here")
+        return namesake
+
+    def _changed_elsewhere(self, entry, current):
+        """Settle the upload of *entry* if iCloud has a version of it that wasn't seen yet.
+
+        Returns False if there is none, so the upload can go ahead.
+        """
+        same_item = current.data["drivewsid"] == entry["remote_drivewsid"]
+        # "structure::content": the first part changes with the name or folder.
+        known, now = ((etag or "").split("::")[-1] for etag in (entry["remote_etag"], current.data.get("etag")))
+        if same_item and (not known or known == now):
+            return False
+        meta = self._node_to_meta(current, entry["path"])
+        with self.apply_lock:
+            version = self._file_version(entry["path"])
+            if self._same_contents(current, entry["path"]):
+                # Most likely an upload of ours whose answer got lost.
+                self.state.mark_clean(entry["path"], meta, self.mirror.file_sha256(entry["path"]))
+                if self._file_version(entry["path"]) != version:
+                    self.state.mark_dirty(entry["path"])
+                self._log_sync("file-already-uploaded", path=entry["path"])
+                return True
+            self._resolve_conflict(self.state.get_entry(entry["path"]))
+            self._materialize_remote_entry(meta)
+        return True
+
+    def _same_contents(self, node, path):
+        size = int(node.data.get("size") or 0)
+        if node.type != "file" or size != self.mirror.stat_local(path).st_size:
+            return False
+        if not size:
+            return True
+        digest = hashlib.sha256()
+        with closing(node.open(stream=True)) as response:
+            for chunk in response.iter_content(IO_CHUNK_SIZE):
+                digest.update(chunk)
+        return digest.hexdigest() == self.mirror.file_sha256(path)
+
+    def _upload_new_version(self, parent_node, node, stream):
+        """Upload *stream* as the new contents of the existing file *node*.
+
+        pyicloud can only add files. This is its send_file() with the command
+        that updates one, so iCloud has the old version until it has the new.
+        """
+        drive, zone = self.drive, node.data["zone"]
+        params = dict(drive.params)
+        params.update(drive._get_token_from_cookie())
+        _, url = drive._get_upload_contentws_url(stream, zone, params)
+        response = drive.session.post(url, files={stream.name: stream})
+        drive._raise_if_error(response)
+        sent = response.json()["singleFile"]
+        data = {
+            "signature": sent["fileChecksum"],
+            "wrapping_key": sent["wrappingKey"],
+            "reference_signature": sent["referenceChecksum"],
+            "size": sent["size"],
+        }
+        if sent.get("receipt"):  # absent for empty files
+            data["receipt"] = sent["receipt"]
+        now = int(time.time() * 1000)
+        response = drive.session.post(
+            drive._document_root + f"/ws/{zone}/update/documents",
+            params=params,
+            headers={"Content-Type": "text/plain"},
+            json={
+                "command": "modify_file",
+                "document_id": node.data["docwsid"],
+                "data": data,
+                "path": {"starting_document_id": parent_node.data["docwsid"], "path": stream.name},
+                "allow_conflict": True,
+                "create_short_guid": True,
+                "file_flags": {"is_writable": True, "is_executable": False, "is_hidden": False},
+                "mtime": now,
+                "btime": now,
+            },
+        )
+        drive._raise_if_error(response)
+        answer = response.json()
+        for part in [answer, *(answer.get("results") or [])]:
+            status = part.get("status") or {}
+            if status.get("status_code"):
+                raise RuntimeError("iCloud refused the new version (%s)" % (status.get("error_message") or status))
+
+    def _note_upload_blocked(self, path):
+        """Log, at most every UPLOAD_BLOCKED_LOG_SECONDS per path, an upload skipped for a missing parent."""
+        now = time.monotonic()
+        last = self.upload_blocked_logged.get(path)
+        if last is not None and now - last < self.UPLOAD_BLOCKED_LOG_SECONDS:
+            return
+        if len(self.upload_blocked_logged) > 10000:
+            self.upload_blocked_logged.clear()
+        self.upload_blocked_logged[path] = now
+        self._log_sync("upload-blocked", level=logging.WARNING, path=path, reason="parent-missing")
 
     def _sync_move_or_rename(self, entry):
         synced_path = entry["synced_path"]
@@ -3715,19 +3918,26 @@ class ICloudFS(Fuse):
         try:
             self.mirror.create_file(path)
             stats = self.mirror.stat_local(path)
-            self.state.upsert_entry(
-                {
-                    "path": path,
-                    "type": "file",
-                    "parent_path": os.path.dirname(path) or "/",
-                    "size": 0,
-                    "mtime": int(stats.st_mtime),
-                    "hydrated": True,
-                    "dirty": True,
-                    "tombstone": False,
-                    "synced_path": None,
-                }
-            )
+            with self.state.lock:
+                # Created again before its delete was sent: a new version of
+                # the same iCloud file.
+                deleted = self.state.get_entry(path)
+                if not (deleted and deleted["type"] == "file" and deleted["tombstone"]):
+                    deleted = {"synced_path": None}
+                self.state.upsert_entry(
+                    {
+                        **deleted,
+                        "path": path,
+                        "type": "file",
+                        "parent_path": os.path.dirname(path) or "/",
+                        "size": 0,
+                        "mtime": int(stats.st_mtime),
+                        "hydrated": True,
+                        "dirty": True,
+                        "tombstone": False,
+                        "local_sha256": None,
+                    }
+                )
             self.state.queue_op("create", path)
             self._log_file_op("create", path, mode=oct(mode), flags=flags)
             return 0
@@ -3887,7 +4097,9 @@ class ICloudFS(Fuse):
         try:
             if self.mirror.exists(path):
                 self.mirror.remove_file(path)
-            if entry["remote_drivewsid"]:
+            if self.state.inherit_identity(entry):
+                pass
+            elif entry["remote_drivewsid"]:
                 self.state.mark_tombstone(path)
                 self.state.queue_op("delete", path)
             else:
@@ -3924,7 +4136,23 @@ class ICloudFS(Fuse):
         if not entry:
             return -errno.ENOENT
 
-        if sync_engine._is_directory_type(entry["type"]):
+        if normalize_icloud_path(oldpath) == normalize_icloud_path(newpath):
+            return 0
+        is_directory = sync_engine._is_directory_type(entry["type"])
+        replaced = state.get_entry(newpath)
+        if self.mirror.is_dir(newpath):
+            if not is_directory:
+                return -errno.EISDIR
+            # An empty folder may be replaced, but not one that iCloud has too:
+            # both would need the same entry until its delete was sent.
+            if self.mirror.listdir(newpath) or (replaced and replaced["remote_drivewsid"]):
+                return -errno.ENOTEMPTY
+        elif is_directory and self.mirror.exists(newpath):
+            return -errno.ENOTDIR
+        if not is_directory and replaced and replaced["type"] == "file":
+            return self._rename_over_file(oldpath, newpath)
+
+        if is_directory:
             old_root = normalize_icloud_path(oldpath)
             new_root = normalize_icloud_path(newpath)
             for descendant in state._fetch_subtree(old_root):
@@ -3947,6 +4175,26 @@ class ICloudFS(Fuse):
             self.state.rename_tree(oldpath, newpath, root_dirty=True)
             self.state.queue_op("rename", oldpath, newpath)
             self._log_file_op("rename", oldpath, target_path=newpath)
+            return 0
+        except Exception as exc:
+            self.logger.error("Error renaming %s to %s: %s", oldpath, newpath, exc)
+            return -errno.EIO
+
+    def _rename_over_file(self, oldpath, newpath):
+        """Rename a file over a tracked one, or one whose delete has yet to be sent.
+
+        This is how many programs save: they write a temporary file first.
+        """
+        try:
+            self.sync_engine.ensure_local_file(oldpath)
+            # Not while the old version is being downloaded.
+            with self.sync_engine._path_lock(newpath):
+                checksum = self.mirror.file_sha256(oldpath)
+                self.mirror.rename_path(oldpath, newpath)
+                stats = self.mirror.stat_local(newpath)
+                self.state.replace_file(oldpath, newpath, stats.st_size, int(stats.st_mtime), checksum)
+            self.state.queue_op("update", newpath)
+            self._log_file_op("rename", oldpath, target_path=newpath, replaced=True)
             return 0
         except Exception as exc:
             self.logger.error("Error renaming %s to %s: %s", oldpath, newpath, exc)

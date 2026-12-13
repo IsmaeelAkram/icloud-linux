@@ -247,6 +247,12 @@ cp -r ~/.cache/icloud-linux/mirror/Downloads/ ~/Desktop/intake/
 
 The mirror is a plain directory on disk — reads are instant, no network involved. Copying from the FUSE mount works too but may trigger downloads for any files not yet hydrated.
 
+## Editing Files
+
+Saving a file uploads it as a new version of the same iCloud file. iCloud keeps the old version until the new one has arrived, so a failed upload loses nothing. This also holds for programs that save by writing a temporary file and renaming it over the original.
+
+If the file was changed on another device since the last check, both versions are kept: yours gets `.local-conflict-<time>` added to its name.
+
 ## Deleting Files And The Trash
 
 Deletes made through the mount (`rm`, Shift+Delete, or "Move to Trash" in a file manager) are sent to iCloud Drive's **Recently Deleted**, the same place deletes from a Mac or iCloud.com go. They can be recovered there for about 30 days.

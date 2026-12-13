@@ -25,7 +25,7 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
         super().setUp()
         self.node = Mock()
         self.engine._node_from_entry = Mock(return_value=self.node)
-        self.engine._ensure_remote_parent = Mock(return_value=Mock())
+        self.engine._ensure_remote_parent = Mock(return_value=Mock(get_children=Mock(return_value=[])))
 
     def apply(self, *metas, started=None):
         return self.engine._apply_remote_snapshot(
