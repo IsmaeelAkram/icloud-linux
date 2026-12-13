@@ -92,7 +92,7 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
         self.add_local_entry("/new", "folder", "dir-id")
         self.add_local_entry("/new/a.md", "file", "a-id")
         self.begin_crawl()
-        self.state.mark_synced_subtree("/new")
+        self.state.mark_synced_subtree("/new", "dir-id")
 
         self.apply(meta("/old", "dir-id", "folder", 0), meta("/old/a.md", "a-id"), meta("/old/b.md", "b-id"))
 

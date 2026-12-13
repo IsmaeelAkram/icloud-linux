@@ -1,0 +1,880 @@
+import errno
+import os
+import time
+import unittest
+from unittest.mock import Mock
+
+import test_driver
+from driver import ROOT_DRIVEWSID, TRASH_PARENT_ID
+from pyicloud.services.drive import DriveNode
+
+
+class FakeICloud:
+    """iCloud Drive in memory, at the level of pyicloud's DriveService.
+
+    As on the real one, two items in a folder never have the same name, a
+    change needs the item's current etag, and refusals come as a status.
+    """
+
+    service_root, params = "https://drive", {}
+
+    def __init__(self):
+        self.items = {ROOT_DRIVEWSID: {"type": "FOLDER", "name": "root", "parent": None}}
+        self.session = self
+        self.log = []  # What was done, as (what, path before it).
+        self.refuse = set()  # Such changes are answered with UNKNOWN.
+
+    def add(self, path, body=None):
+        return self._new(self.find(os.path.dirname(path)), os.path.basename(path), body)
+
+    def _new(self, parent, name, body):
+        remote_id = "item-%d" % len(self.items)
+        kind = "FOLDER" if body is None else "FILE"
+        self.items[remote_id] = {
+            "type": kind, "name": self._free_name(parent, name), "parent": parent, "body": body, "structure": 1, "content": 1,
+        }
+        return remote_id
+
+    def _free_name(self, parent, name):
+        taken, number, free = {self.items[child]["name"] for child in self._children(parent)}, 2, name
+        while free in taken:
+            base, extension = os.path.splitext(name)
+            free, number = "%s %d%s" % (base, number, extension), number + 1
+        return free
+
+    def _children(self, folder):
+        return [remote_id for remote_id, item in self.items.items() if item["parent"] == folder]
+
+    def find(self, path):
+        found = ROOT_DRIVEWSID
+        for name in path.strip("/").split("/") if path.strip("/") else []:
+            found = next(child for child in self._children(found) if self.items[child]["name"] == name)
+        return found
+
+    def path(self, remote_id):
+        """Return where an item is; what is in Recently Deleted starts with TRASH_ROOT."""
+        names = []
+        while remote_id not in (ROOT_DRIVEWSID, TRASH_PARENT_ID):
+            names.append(self.items[remote_id]["name"])
+            remote_id = self.items[remote_id]["parent"]
+        return ("" if remote_id == ROOT_DRIVEWSID else remote_id) + "/" + "/".join(reversed(names))
+
+    def tree(self):
+        """Return {path: contents, or None for a folder} of what is not deleted."""
+        paths = {self.path(remote_id): item.get("body") for remote_id, item in self.items.items()}
+        return {path: body for path, body in sorted(paths.items()) if path.startswith("/") and path != "/"}
+
+    def _data(self, remote_id):
+        item = self.items[remote_id]
+        data = {"drivewsid": remote_id, "docwsid": remote_id, "name": item["name"], "type": item["type"],
+                "parentId": item["parent"], "zone": "z", "status": "OK"}
+        if item["parent"]:
+            data["etag"] = "%d::%d" % (item["structure"], item["content"])
+        if item["type"] == "FILE":
+            data.update(size=len(item["body"]), dateModified="2026-01-01T00:00:00Z")
+        return data
+
+    def get_node_data(self, remote_id, share_id=None):
+        data = self._data(remote_id)
+        if data["type"] == "FOLDER":
+            data["items"] = [self._data(child) for child in self._children(remote_id)]
+        return data
+
+    @property
+    def root(self):
+        return DriveNode(self, self.get_node_data(ROOT_DRIVEWSID))
+
+    def post(self, url, json, **kwargs):  # Lists several folders.
+        return Mock(json=Mock(return_value=[self.get_node_data(item["drivewsid"]) for item in json]))
+
+    def _raise_if_error(self, response):
+        pass
+
+    def _change(self, what, remote_id, etag, **changes):
+        path = self.path(remote_id)
+        if (what, path) in self.refuse or path.startswith(TRASH_PARENT_ID):
+            return {"items": [{"drivewsid": remote_id, "parentId": self.items[remote_id]["parent"], "status": "UNKNOWN"}]}
+        if etag != self._data(remote_id)["etag"]:
+            return {"items": [{**self._data(remote_id), "status": "ETAG_CONFLICT"}]}
+        item = self.items[remote_id]
+        parent = changes.get("parent", item["parent"])
+        item["parent"] = None  # Its own name isn't taken.
+        item.update(parent=parent, name=self._free_name(parent, changes.get("name", item["name"])))
+        item["structure"] += 1
+        self.log.append((what, path))
+        return {"items": [self._data(remote_id)]}
+
+    def move_items_to_trash(self, remote_id, etag):
+        return self._change("trash", remote_id, etag, parent=TRASH_PARENT_ID)
+
+    def rename_items(self, remote_id, etag, name):
+        return self._change("rename", remote_id, etag, name=name)
+
+    def move_nodes_to_node(self, nodes, destination):
+        return self._change("move", nodes[0].data["drivewsid"], nodes[0].data["etag"], parent=destination.data["drivewsid"])
+
+    def create_folders(self, parent, name):
+        if self._free_name(parent, name) != name:
+            return {"folders": [{"status": "UNKNOWN"}]}
+        self.log.append(("mkdir", self.path(self._new(parent, name, None))))
+        return {"folders": [{"status": "OK"}]}
+
+    def send_file(self, parent, stream, zone=None):
+        self.log.append(("upload", self.path(self._new(parent, stream.name, stream.read()))))
+
+    def update_file(self, parent_node, node, stream):
+        item = self.items[node.data["drivewsid"]]
+        item.update(body=stream.read(), content=item["content"] + 1)
+        self.log.append(("update", self.path(node.data["drivewsid"])))
+
+    def get_file(self, remote_id, zone=None, **kwargs):
+        return Mock(iter_content=lambda size: iter([self.items[remote_id]["body"]]))
+
+
+class CloudTestCase(test_driver.DesktopTestCase):
+    """A mounted folder and a fake iCloud that keeps its own items."""
+
+    def setUp(self):
+        super().setUp()
+        self.cloud = self.api.drive = FakeICloud()
+        self.engine._upload_new_version = self.cloud.update_file
+
+    def have(self, *paths):
+        """Put items on iCloud and sync them. Folders end with "/"; a file has its path as contents."""
+        for path in paths:
+            self.cloud.add(path.rstrip("/"), None if path.endswith("/") else path.encode())
+        self.crawl()
+
+    def crawl(self):
+        later = int(time.time()) + 60
+        snapshot = self.engine._crawl_remote_snapshot()
+        applied = self.engine._apply_remote_snapshot(snapshot, crawl_started_at=later)
+        for path in self.state.list_unhydrated_paths():
+            self.engine.ensure_local_file(path)
+        return applied
+
+    def write(self, path, body):
+        if not self.mirror.exists(path):
+            self.assertEqual(self.fs.create(path, 0o644), 0)
+        self.assertEqual(self.fs.truncate(path, 0), 0)
+        self.assertEqual(self.fs.write(path, body, 0), len(body))
+
+    def rename(self, oldpath, newpath):
+        self.assertEqual(self.fs.rename(oldpath, newpath), 0)
+
+    def remove(self, path):
+        """Like rm -rf."""
+        if not self.mirror.is_dir(path):
+            return self.assertEqual(self.fs.unlink(path), 0)
+        for name in self.mirror.listdir(path):
+            self.remove(path + "/" + name)
+        self.assertEqual(self.fs.rmdir(path), 0)
+
+    def trash(self, path):
+        self.rename(path, self.TRASH + "/files/" + os.path.basename(path))
+
+    def undo(self, path):
+        self.rename(self.TRASH + "/files/" + os.path.basename(path), path)
+
+    def local(self):
+        """Return {path: contents, or None for a folder} of what the user sees."""
+        found, folders = {}, ["/"]
+        while folders:
+            folder = folders.pop()
+            for name in self.mirror.listdir(folder):
+                path = folder.rstrip("/") + "/" + name
+                if path == self.TRASH:
+                    continue
+                found[path] = None if self.mirror.is_dir(path) else self.mirror.read(path, 1000, 0)
+                if found[path] is None:
+                    folders.append(path)
+        return dict(sorted(found.items()))
+
+    def assert_everywhere(self, expected, passes=2):
+        """Upload and crawl; then iCloud, the local files and the sync state must all match *expected*."""
+        for _ in range(passes):
+            self.engine.sync_dirty_entries()
+            self.crawl()
+        self.assertEqual(self.cloud.tree(), expected)
+        self.assertEqual(self.local(), expected)
+        self.assertEqual([entry["path"] for entry in self.state.list_entries()], sorted(expected))
+        self.assertEqual(self.state.list_dirty_entries(), [])
+
+
+class SimilarNamesTests(CloudTestCase):
+    """What is done to a folder must not touch one whose name only looks like it to SQL's LIKE."""
+
+    PAIRS = (("my_notes", "my-notes"), ("Docs", "docs"), ("100%", "100 euro"))
+
+    def each_pair(self):
+        for name, similar in self.PAIRS:
+            with self.subTest(name=name):
+                self.have("/%s/" % name, "/%s/a" % name, "/%s/" % similar, "/%s/a" % similar, "/%s/b" % similar)
+                self.write("/%s/a" % similar, b"edited")
+                self.write("/%s/new" % similar, b"new")
+                yield "/" + name, "/" + similar
+                expected = {
+                    "/" + similar: None, "/%s/a" % similar: b"edited",
+                    "/%s/b" % similar: b"/%s/b" % similar.encode(), "/%s/new" % similar: b"new",
+                }
+                self.assert_everywhere({**self.kept, **expected})
+                for path in ("/" + similar, *self.kept):
+                    if path.count("/") == 1:
+                        self.remove(path)
+                self.assert_everywhere({})
+
+    def test_deleted(self):
+        self.kept = {}
+        for path, _similar in self.each_pair():
+            self.remove(path)
+
+    def test_moved_to_the_trash(self):
+        self.kept = {}
+        for path, _similar in self.each_pair():
+            self.trash(path)
+
+    def test_renamed(self):
+        for path, _similar in self.each_pair():
+            self.kept = {"/z": None, "/z/a": path.encode() + b"/a"}
+            self.rename(path, "/z")
+
+    def test_renamed_on_icloud(self):
+        for path, _similar in self.each_pair():
+            self.kept = {"/z": None, "/z/a": path.encode() + b"/a"}
+            self.cloud.items[self.cloud.find(path)]["name"] = "z"
+            self.crawl()
+
+    def test_deleted_on_icloud(self):
+        self.kept = {}
+        for path, _similar in self.each_pair():
+            self.cloud.items[self.cloud.find(path)]["parent"] = TRASH_PARENT_ID
+            self.crawl()
+
+
+class ReusedNameTests(CloudTestCase):
+    """A name can be used again before iCloud has got the delete of what had it."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/A/old", "/B/", "/B/x", "/B/y", "/f")
+
+    def deletes(self):
+        """Yield each way to delete a folder, starting anew for each."""
+        for delete in (self.remove, self.trash):
+            with self.subTest(delete=delete.__name__):
+                yield delete
+                for path in list(self.local()):
+                    if self.mirror.exists(path):
+                        self.remove(path)
+                self.mirror.remove_tree(self.TRASH + "/files/A")
+                self.assert_everywhere({})
+                self.have("/A/", "/A/x", "/A/old", "/B/", "/B/x", "/B/y", "/f")
+
+    def test_folder_renamed_to_a_deleted_one(self):
+        for delete in self.deletes():
+            self.write("/B/x", b"edited")
+            self.write("/B/new", b"new")
+            delete("/A")
+            self.rename("/B", "/A")
+            self.assert_everywhere({"/A": None, "/A/new": b"new", "/A/x": b"edited", "/A/y": b"/B/y", "/f": b"/f"})
+
+    def test_new_folder_renamed_to_a_deleted_one(self):
+        for delete in self.deletes():
+            self.fs.mkdir("/build", 0o755)
+            self.write("/build/x", b"new")
+            delete("/A")
+            self.rename("/build", "/A")
+            self.remove("/B")
+            self.assert_everywhere({"/A": None, "/A/x": b"new", "/f": b"/f"})
+
+    def test_check_before_the_delete_is_sent(self):
+        for delete in self.deletes():
+            delete("/A")
+            self.rename("/B", "/A")
+            expected = {"/A": None, "/A/x": b"/B/x", "/A/y": b"/B/y", "/f": b"/f"}
+            self.crawl()
+            self.assertEqual(self.local(), expected)
+            self.assert_everywhere(expected)
+
+    def test_file_renamed_to_a_deleted_folder(self):
+        for delete in self.deletes():
+            self.write("/f", b"edited")
+            delete("/A")
+            self.rename("/f", "/A")
+            self.assert_everywhere({"/A": b"edited", "/B": None, "/B/x": b"/B/x", "/B/y": b"/B/y"})
+
+    def test_folder_renamed_to_a_deleted_file(self):
+        self.remove("/f")
+        self.remove("/A")
+        self.rename("/B", "/f")
+        self.assert_everywhere({"/f": None, "/f/x": b"/B/x", "/f/y": b"/B/y"})
+
+    def test_renamed_while_the_delete_is_sent(self):
+        self.trash("/A")
+        send = self.cloud.move_items_to_trash
+
+        def rename_first(remote_id, etag):
+            self.rename("/B", "/A")
+            return send(remote_id, etag)
+
+        self.cloud.move_items_to_trash = rename_first
+        self.engine.sync_dirty_entries()
+        self.cloud.move_items_to_trash = send
+        self.assert_everywhere({"/A": None, "/A/x": b"/B/x", "/A/y": b"/B/y", "/f": b"/f"})
+        self.assertEqual([path for what, path in self.cloud.log if what == "trash"], ["/A"])
+
+    def test_renamed_on_icloud_to_one_deleted_here(self):
+        self.remove("/f")
+        remote_id = self.cloud.find("/f")
+        self.cloud.refuse.add(("trash", "/f"))
+        self.engine.sync_dirty_entries()
+        self.cloud.items[remote_id]["name"] = "g"
+        self.cloud.items[self.cloud.find("/B/x")].update(parent=ROOT_DRIVEWSID, name="f")
+        self.crawl()
+        self.assertEqual(self.mirror.read("/f", 10, 0), b"/B/x")
+        self.assertEqual(self.state.get_entry("/f")["remote_drivewsid"], self.cloud.find("/f"))
+
+    def test_rename_that_cannot_be_recorded_is_undone(self):
+        self.remove("/A")
+        before = self.local()
+        self.state.conn.execute("CREATE TRIGGER full BEFORE UPDATE ON entries WHEN NEW.path = '/A/y' BEGIN SELECT RAISE(FAIL, 'disk full'); END")
+        self.assertEqual(self.fs.rename("/B", "/A"), -errno.EIO)
+        self.state.conn.execute("DROP TRIGGER full")
+        self.assertEqual(self.local(), before)
+        self.assert_everywhere({"/B": None, "/B/x": b"/B/x", "/B/y": b"/B/y", "/f": b"/f"})
+
+    def test_folder_created_again(self):
+        for delete in self.deletes():
+            delete("/A")
+            self.assertEqual(self.fs.mkdir("/A", 0o755), 0)
+            self.write("/A/x", b"new")
+            self.assert_everywhere({"/A": None, "/A/x": b"new", "/B": None, "/B/x": b"/B/x", "/B/y": b"/B/y", "/f": b"/f"})
+
+    def test_folder_created_again_while_its_delete_fails(self):
+        self.trash("/A")
+        self.fs.mkdir("/A", 0o755)
+        self.write("/A/x", b"new")
+        self.cloud.refuse.add(("trash", "/A"))
+        for _ in range(2):
+            self.engine.sync_dirty_entries()
+            self.crawl()
+            self.assertEqual(self.mirror.listdir("/A"), ["x"])
+            self.assertEqual(self.cloud.tree()["/A/x"], b"/A/x")
+        self.cloud.refuse.clear()
+        self.assert_everywhere({"/A": None, "/A/x": b"new", "/B": None, "/B/x": b"/B/x", "/B/y": b"/B/y", "/f": b"/f"})
+
+    def test_folder_created_with_the_name_of_a_deleted_file(self):
+        self.remove("/f")
+        self.remove("/A")
+        self.remove("/B")
+        self.assertEqual(self.fs.mkdir("/f", 0o755), 0)
+        self.write("/f/new", b"new")
+        self.assert_everywhere({"/f": None, "/f/new": b"new"})
+
+    def test_file_created_with_the_name_of_a_deleted_folder(self):
+        for delete in self.deletes():
+            delete("/A")
+            self.write("/A", b"new")
+            self.remove("/B")
+            self.assert_everywhere({"/A": b"new", "/f": b"/f"})
+
+    def test_folder_from_the_trash_under_the_name_of_another_deleted_one(self):
+        self.trash("/A")
+        self.engine.sync_dirty_entries()
+        self.state.trashed_entries.clear()  # As after a restart.
+        self.rename("/B", "/A")
+        self.engine.sync_dirty_entries()
+        self.rename("/A", self.TRASH + "/files/A.2")
+        self.undo("/A")
+        self.assert_everywhere({"/A": None, "/A/old": b"/A/old", "/A/x": b"/A/x", "/f": b"/f"})
+
+    def test_undone_after_its_name_was_used_again(self):
+        self.trash("/A")
+        self.fs.mkdir("/A", 0o755)
+        self.remove("/A")
+        self.undo("/A")
+        self.assertEqual([what for what, path in self.cloud.log], [])
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(self.state.get_entry("/A/x")["remote_drivewsid"], self.cloud.find("/A/x"))
+
+    def test_undone_after_the_file_that_took_its_place_was_deleted(self):
+        for upload in (False, True):
+            with self.subTest(upload=upload):
+                self.trash("/A/x")
+                self.write("/A/x", b"new")
+                if upload:
+                    self.engine.sync_dirty_entries()
+                self.rename("/A/x", "/B/z")
+                self.remove("/B/z")
+                self.undo("/A/x")
+                self.assert_everywhere({
+                    "/A": None, "/A/old": b"/A/old", "/A/x": b"/A/x",
+                    "/B": None, "/B/x": b"/B/x", "/B/y": b"/B/y", "/f": b"/f",
+                })
+
+    def test_deleted_top_folder_of_what_is_synced(self):
+        self.engine.sync_paths = ["/A"]
+        self.remove("/A")
+        self.fs.mkdir("/A", 0o755)
+        self.write("/A/x", b"new")
+        self.engine.sync_dirty_entries()
+        self.assertEqual({path: body for path, body in self.cloud.tree().items() if path.startswith("/A")}, {"/A": None, "/A/x": b"new"})
+        self.assertEqual(self.state.list_dirty_entries(), [])
+
+    def test_deleted_file_changed_elsewhere_comes_back_without_a_trace(self):
+        self.remove("/f")
+        self.cloud.items[self.cloud.find("/f")].update(body=b"theirs", content=2)
+        self.remove("/A/x")
+        self.cloud.items[self.cloud.find("/A/x")].update(body=b"theirs", content=2)
+        self.remove("/A")
+        self.remove("/B")
+        self.crawl()
+        self.assertEqual(self.local(), {"/f": b"theirs"})
+        self.assert_everywhere({"/f": b"theirs"})
+
+
+class KeptDeletesTests(CloudTestCase):
+    """What happens to the folder that a deleted item was in must not bring the item back."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/A/y")
+
+    def test_moved_into_a_new_folder_that_is_deleted_too(self):
+        for delete in (self.remove, self.trash):
+            with self.subTest(delete=delete.__name__):
+                self.fs.mkdir("/new", 0o755)
+                self.rename("/A/x", "/new/x")
+                delete("/new")
+                self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+                self.have("/A/x")
+
+    def test_deleted_in_a_new_folder_that_is_moved_to_the_trash(self):
+        self.fs.mkdir("/new", 0o755)
+        self.rename("/A/x", "/new/x")
+        self.remove("/new/x")
+        self.trash("/new")
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+
+    def test_folder_created_again_and_deleted_again(self):
+        self.remove("/A")
+        self.fs.mkdir("/A", 0o755)
+        self.remove("/A")
+        self.assert_everywhere({})
+
+    def test_empty_new_folder_replaced(self):
+        self.fs.mkdir("/new", 0o755)
+        self.rename("/A/x", "/new/x")
+        self.remove("/new/x")
+        self.fs.mkdir("/other", 0o755)
+        self.rename("/other", "/new")
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y", "/new": None})
+
+    def test_folder_of_the_moved_item_is_deleted_on_icloud(self):
+        self.have("/B/", "/B/z")
+        self.rename("/A/x", "/B/x")
+        self.remove("/B/x")
+        self.cloud.items[self.cloud.find("/B")]["parent"] = TRASH_PARENT_ID
+        self.crawl()
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+
+    def test_moved_to_where_its_folder_was_and_to_the_trash_with_it(self):
+        self.rename("/A", "/B")
+        self.fs.mkdir("/A", 0o755)
+        self.rename("/B/x", "/A/x")
+        self.trash("/A")
+        self.assert_everywhere({"/B": None, "/B/y": b"/A/y"})
+
+    def test_undoing_the_delete_of_a_folder_keeps_earlier_ones_in_it(self):
+        self.remove("/A/x")
+        self.trash("/A")
+        self.undo("/A")
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+        self.assertEqual(self.cloud.log, [("trash", "/A/x")])
+
+    def test_undone_after_the_delete_was_sent(self):
+        self.remove("/A/x")
+        self.trash("/A")
+        self.engine.sync_dirty_entries()
+        self.undo("/A")
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+
+    def test_undone_while_the_delete_is_sent(self):
+        self.remove("/A/x")
+        self.trash("/A")
+        send = self.cloud.move_items_to_trash
+
+        def undo_first(remote_id, etag):
+            self.undo("/A")
+            return send(remote_id, etag)
+
+        self.cloud.move_items_to_trash = undo_first
+        self.engine.sync_dirty_entries()
+        self.cloud.move_items_to_trash = send
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+
+
+class MovedFolderTests(CloudTestCase):
+    """What was moved into or out of a folder that is itself renamed or moved."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/A/sub/", "/A/sub/z", "/P/", "/P/y")
+
+    def test_moved_into_a_renamed_folder(self):
+        self.rename("/P", "/Q")
+        self.rename("/A/x", "/Q/x")
+        self.rename("/A/sub", "/Q/sub")
+        self.assert_everywhere({
+            "/A": None, "/Q": None, "/Q/sub": None, "/Q/sub/z": b"/A/sub/z", "/Q/x": b"/A/x", "/Q/y": b"/P/y",
+        })
+        self.assertNotIn("upload", [what for what, path in self.cloud.log])
+
+    def test_moved_into_a_renamed_folder_and_checked_before_the_rest_is_sent(self):
+        self.rename("/P", "/Q")
+        self.rename("/A/sub", "/Q/sub")
+        self.cloud.refuse.add(("move", "/A/sub"))
+        self.engine.sync_dirty_entries()
+        self.crawl()
+        self.assertTrue(self.mirror.exists("/Q/sub/z"))
+        self.cloud.refuse.clear()
+        self.assert_everywhere({
+            "/A": None, "/A/x": b"/A/x", "/Q": None, "/Q/sub": None, "/Q/sub/z": b"/A/sub/z", "/Q/y": b"/P/y",
+        })
+
+    def test_renamed_inside_a_renamed_folder(self):
+        self.rename("/A", "/B")
+        self.rename("/B/sub", "/B/sub2")
+        self.rename("/B/sub2/z", "/B/z2")
+        self.assert_everywhere({
+            "/B": None, "/B/sub2": None, "/B/x": b"/A/x", "/B/z2": b"/A/sub/z", "/P": None, "/P/y": b"/P/y",
+        })
+        self.assertNotIn(("move", "/B/sub"), self.cloud.log)
+
+    def test_moved_out_of_a_folder_that_was_renamed_on_icloud(self):
+        self.rename("/A/x", "/x")
+        self.remove("/A/sub/z")
+        self.cloud.refuse.update({("move", "/A/x"), ("trash", "/A/sub/z")})
+        self.engine.sync_dirty_entries()
+        self.cloud.refuse.clear()
+        self.cloud.items[self.cloud.find("/A")]["name"] = "B"
+        self.crawl()
+        self.assert_everywhere({"/B": None, "/B/sub": None, "/P": None, "/P/y": b"/P/y", "/x": b"/A/x"})
+
+    def test_moved_back_to_a_new_folder_with_the_old_name(self):
+        self.rename("/A", "/B")
+        self.fs.mkdir("/A", 0o755)
+        self.rename("/B/x", "/A/x")
+        self.rename("/B/sub", "/A/sub")
+        self.assert_everywhere({
+            "/A": None, "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/A/x": b"/A/x", "/B": None, "/P": None, "/P/y": b"/P/y",
+        })
+
+    def test_deleted_or_renamed_again_while_its_rename_is_sent(self):
+        send = self.cloud.rename_items
+        for again in (lambda: self.remove("/Q"), lambda: self.rename("/Q", "/A/R")):
+            self.rename("/P", "/Q")
+
+            def rename_items(*args):
+                self.cloud.rename_items = send
+                again()
+                return send(*args)
+
+            self.cloud.rename_items = rename_items
+            self.engine.sync_dirty_entries()
+            if self.mirror.exists("/A/R"):
+                self.assert_everywhere({
+                    "/A": None, "/A/R": None, "/A/R/y": b"/P/y", "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/A/x": b"/A/x",
+                })
+            else:
+                self.assert_everywhere({"/A": None, "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/A/x": b"/A/x"})
+                self.have("/P/", "/P/y")
+
+    def test_move_whose_upload_fails_is_not_sent_again(self):
+        self.rename("/A/x", "/P/x2")
+        self.engine._upload_new_version = Mock(side_effect=RuntimeError("500"))
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.crawl()["conflicts"], 0)
+        self.engine._upload_new_version = self.cloud.update_file
+        self.assert_everywhere({
+            "/A": None, "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/P": None, "/P/x2": b"/A/x", "/P/y": b"/P/y",
+        })
+        self.assertEqual([what for what, path in self.cloud.log if what != "update"], ["move", "rename"])
+
+
+class EmptiedFolderTests(CloudTestCase):
+    """What was moved out of a folder must not go to iCloud's trash with the folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/A/old", "/A/sub/", "/A/sub/z", "/B/")
+
+    def assert_all_kept(self, expected):
+        kept = {self.cloud.find(path) for path in ("/A/x", "/A/sub", "/A/sub/z")}
+        self.assert_everywhere(expected, passes=3)
+        self.assertEqual(
+            [what for what, path in self.cloud.log if what == "upload"], [], "moved, not uploaded again"
+        )
+        self.assertEqual({self.cloud.find(path) for path in expected} & kept, kept)
+        self.assertTrue(all("old" not in path for path in self.cloud.tree()))
+
+    def test_moved_out_then_deleted(self):
+        for delete in (self.remove, self.trash):
+            with self.subTest(delete=delete.__name__):
+                self.rename("/A/x", "/x")
+                self.rename("/A/sub", "/B/sub")
+                delete("/A")
+                self.engine.sync_dirty_entries()
+                self.assertEqual(self.state.list_dirty_entries(), [])
+                self.assertEqual([path for what, path in self.cloud.log if what == "trash" and path != "/A/old"], ["/A"])
+                self.assert_everywhere({"/B": None, "/B/sub": None, "/B/sub/z": b"/A/sub/z", "/x": b"/A/x"})
+                for path in ("/B/sub", "/x"):
+                    self.remove(path)
+                self.assert_everywhere({"/B": None})
+                self.have("/A/", "/A/x", "/A/old", "/A/sub/", "/A/sub/z")
+                self.cloud.log.clear()
+
+    def test_folder_waits_until_the_moves_have_worked(self):
+        self.rename("/A/x", "/x")
+        self.rename("/A/sub", "/sub")
+        self.trash("/A")
+        self.cloud.refuse.add(("move", "/A/sub"))
+        for _ in range(2):
+            self.engine.sync_dirty_entries()
+            self.crawl()
+            self.assertIn("/A/sub/z", self.cloud.tree())
+            self.assertEqual(self.local(), {"/B": None, "/sub": None, "/sub/z": b"/A/sub/z", "/x": b"/A/x"})
+        self.cloud.refuse.clear()
+        self.assert_everywhere({"/B": None, "/sub": None, "/sub/z": b"/A/sub/z", "/x": b"/A/x"})
+
+    def test_kept_files_moved_to_a_new_folder_that_takes_its_place(self):
+        for delete in (self.remove, self.trash):
+            with self.subTest(delete=delete.__name__):
+                self.fs.mkdir("/new", 0o755)
+                self.rename("/A/x", "/new/x")
+                self.rename("/A/sub", "/new/sub")
+                delete("/A")
+                self.rename("/new", "/A")
+                self.assert_all_kept({"/A": None, "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/A/x": b"/A/x", "/B": None})
+                self.cloud.add("/A/old", b"/A/old")
+                self.crawl()
+
+    def test_moved_to_where_its_folder_was(self):
+        for name in ("sub", "A"):  # A/A can't be moved out under its own name.
+            with self.subTest(name=name):
+                self.rename("/A/sub", "/A/" + name) if name != "sub" else None
+                self.engine.sync_dirty_entries()
+                self.rename("/A/" + name, "/tmp")
+                self.trash("/A")
+                self.rename("/tmp", "/A")
+                self.assert_everywhere({"/A": None, "/A/z": b"/A/sub/z", "/B": None}, passes=3)
+                self.remove("/A")
+                self.assert_everywhere({"/B": None})
+                self.have("/A/", "/A/x", "/A/old", "/A/sub/", "/A/sub/z")
+
+    def test_check_while_a_folder_is_being_emptied(self):
+        self.fs.mkdir("/new", 0o755)
+        self.rename("/A/sub", "/new/sub")
+        self.trash("/A")
+        self.rename("/new", "/A")
+        send = self.cloud.move_nodes_to_node
+        self.cloud.move_nodes_to_node = Mock(side_effect=RuntimeError("no connection"))
+        self.engine.sync_dirty_entries()
+        self.crawl()
+        self.assertEqual(self.local(), {"/A": None, "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/B": None})
+        self.cloud.move_nodes_to_node = send
+        self.assert_everywhere({"/A": None, "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/B": None})
+
+    def test_older_crawl_applied_while_a_folder_is_being_emptied(self):
+        self.fs.mkdir("/new", 0o755)
+        self.rename("/A/sub", "/new/sub")
+        self.rename("/A/x", "/new/x")
+        self.write("/new/sub/z", b"edited")
+        self.trash("/A")
+        self.rename("/new", "/A")
+        expected = {"/A": None, "/A/sub": None, "/A/sub/z": b"edited", "/A/x": b"/A/x", "/B": None}
+        started, snapshot = int(time.time()), self.engine._crawl_remote_snapshot()
+        send = self.cloud.move_nodes_to_node
+        self.cloud.move_nodes_to_node = Mock(side_effect=RuntimeError("no connection"))
+        self.engine.sync_dirty_entries()
+        applied = self.engine._apply_remote_snapshot(snapshot, crawl_started_at=started)
+        self.assertEqual((applied["conflicts"], self.local()), (0, expected))
+        self.cloud.move_nodes_to_node = send
+        self.assert_everywhere(expected)
+
+    def test_deleted_after_moving_it_out_of_what_was_moved_out(self):
+        for delete in (self.trash, self.remove):
+            with self.subTest(delete=delete.__name__):
+                self.rename("/A/sub", "/sub")
+                self.rename("/sub/z", "/A/z")
+                delete("/A")
+                self.assert_everywhere({"/B": None, "/sub": None})
+                self.remove("/sub")
+                self.mirror.remove_tree(self.TRASH + "/files/A")
+                self.assert_everywhere({"/B": None})
+                self.have("/A/", "/A/x", "/A/old", "/A/sub/", "/A/sub/z")
+
+    def test_undone_after_only_some_of_it_was_deleted(self):
+        self.rename("/A/sub", "/sub")
+        self.rename("/sub/z", "/A/z")
+        self.trash("/A")
+        self.cloud.refuse = {("trash", "/A")}
+        self.engine.sync_dirty_entries()
+        self.cloud.refuse = set()
+        self.undo("/A")
+        self.assert_everywhere({
+            "/A": None, "/A/old": b"/A/old", "/A/x": b"/A/x", "/A/z": b"/A/sub/z", "/B": None, "/sub": None,
+        })
+
+    def test_undone_in_a_folder_that_was_created_again(self):
+        self.trash("/A/x")
+        self.remove("/A")
+        self.fs.mkdir("/A", 0o755)
+        self.undo("/A/x")
+        self.assert_everywhere({"/A": None, "/A/x": b"/A/x", "/B": None})
+
+    def test_undone_while_a_folder_is_being_emptied(self):
+        self.fs.mkdir("/new", 0o755)
+        self.rename("/A/sub", "/new/sub")
+        self.trash("/A")
+        self.rename("/new", "/A")
+        send, self.cloud.move_nodes_to_node = self.cloud.move_nodes_to_node, Mock(side_effect=RuntimeError("no connection"))
+        self.engine.sync_dirty_entries()
+        self.cloud.move_nodes_to_node = send
+        self.rename("/A", "/new")
+        self.undo("/A")
+        self.assert_everywhere({
+            "/A": None, "/A/old": b"/A/old", "/A/x": b"/A/x", "/B": None,
+            "/new": None, "/new/sub": None, "/new/sub/z": b"/A/sub/z",
+        })
+        self.assertNotIn("upload", [what for what, path in self.cloud.log])
+
+    def test_folders_inside_that_are_replaced_too(self):
+        self.have("/A/d/", "/A/d/e/", "/A/d/e/f")
+        self.fs.mkdir("/new", 0o755)
+        self.fs.mkdir("/new/d", 0o755)
+        self.rename("/A/d/e", "/new/d/e")
+        self.trash("/A")
+        self.rename("/new", "/A")
+        self.assert_everywhere({"/A": None, "/A/d": None, "/A/d/e": None, "/A/d/e/f": b"/A/d/e/f", "/B": None})
+
+    def test_rename_waits_for_the_delete_of_what_has_the_name(self):
+        self.remove("/B")
+        self.cloud.refuse.add(("trash", "/B"))
+        self.rename("/A", "/B")
+        self.engine.sync_dirty_entries()
+        self.assertIn("/A/x", self.cloud.tree())
+        self.cloud.refuse.clear()
+        self.assert_everywhere({
+            "/B": None, "/B/old": b"/A/old", "/B/sub": None, "/B/sub/z": b"/A/sub/z", "/B/x": b"/A/x",
+        })
+
+    def test_folders_that_move_up_one_name(self):
+        self.rename("/B", "/C")
+        self.rename("/A", "/B")
+        self.fs.mkdir("/A", 0o755)
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.engine.logger.error.call_args_list, [])
+        self.assertEqual(self.cloud.log, [("rename", "/B"), ("rename", "/A"), ("mkdir", "/A")])
+
+
+class ExchangedNameTests(CloudTestCase):
+    """iCloud adds a number to a name that another item still has, so that one has to make way first."""
+
+    def assert_everywhere(self, expected):
+        super().assert_everywhere(expected, passes=1)
+        self.assertEqual(self.engine.logger.error.call_args_list, [])
+
+    def test_folders_that_swap_names(self):
+        self.have("/A/", "/A/x", "/B/", "/B/y")
+        self.rename("/A", "/tmp")
+        self.rename("/B", "/A")
+        self.rename("/tmp", "/B")
+        self.assert_everywhere({"/A": None, "/A/y": b"/B/y", "/B": None, "/B/x": b"/A/x"})
+
+    def test_files_that_swap_names(self):
+        self.have("/a.txt", "/b.txt")
+        ids = self.cloud.find("/a.txt"), self.cloud.find("/b.txt")
+        self.rename("/a.txt", "/tmp")
+        self.rename("/b.txt", "/a.txt")
+        self.rename("/tmp", "/b.txt")
+        self.assert_everywhere({"/a.txt": b"/b.txt", "/b.txt": b"/a.txt"})
+        self.assertEqual((self.cloud.find("/b.txt"), self.cloud.find("/a.txt")), ids)
+
+    def test_older_crawl_applied_between_two_swapped_folders(self):
+        self.have("/A/", "/A/x", "/B/", "/B/y")
+        self.rename("/A", "/tmp")
+        self.rename("/B", "/A")
+        self.rename("/tmp", "/B")
+        expected = {"/A": None, "/A/y": b"/B/y", "/B": None, "/B/x": b"/A/x"}
+        started, snapshot = int(time.time()), self.engine._crawl_remote_snapshot()
+        send, names = self.cloud.rename_items, []
+
+        def rename_one(remote_id, etag, name):
+            names.append(name)
+            if len(names) == 1:
+                return send(remote_id, etag, name)
+            raise RuntimeError("no connection")
+
+        self.cloud.rename_items = rename_one
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.engine._apply_remote_snapshot(snapshot, crawl_started_at=started)["conflicts"], 0)
+        self.assertEqual(self.local(), expected)
+        self.cloud.rename_items = send
+        self.engine.logger.error.reset_mock()
+        self.assert_everywhere(expected)
+
+    def test_folder_moved_into_a_new_one_with_its_old_name(self):
+        self.have("/A/", "/A/x")
+        self.rename("/A", "/tmp")
+        self.fs.mkdir("/A", 0o755)
+        self.rename("/tmp", "/A/old")
+        self.assert_everywhere({"/A": None, "/A/old": None, "/A/old/x": b"/A/x"})
+        self.assertNotIn("trash", [what for what, path in self.cloud.log])
+
+    def test_folder_moved_into_the_one_that_gets_its_name(self):
+        self.have("/A/", "/A/x", "/B/", "/B/y")
+        self.rename("/A", "/B/in")
+        self.rename("/B", "/A")
+        self.assert_everywhere({"/A": None, "/A/in": None, "/A/in/x": b"/A/x", "/A/y": b"/B/y"})
+
+    def test_moved_with_a_new_name_to_where_its_old_name_is_taken(self):
+        self.have("/A/", "/A/x", "/B/", "/B/A/", "/B/A/z", "/B/x")
+        self.rename("/A/x", "/A/w")
+        self.remove("/A/w")
+        self.cloud.refuse.add(("trash", "/A/x"))
+        self.rename("/B/A", "/C")
+        self.rename("/B/x", "/A/y")
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.state.get_entry("/A/w")["synced_path"], "/A/x")
+        self.cloud.refuse.clear()
+        self.engine.logger.error.reset_mock()
+        self.assert_everywhere({"/A": None, "/A/y": b"/B/x", "/B": None, "/C": None, "/C/z": b"/B/A/z"})
+
+    def test_uploaded_into_a_folder_whose_move_was_refused(self):
+        self.have("/A/", "/A/x")
+        self.rename("/A", "/B")
+        self.write("/B/new", b"new")
+        self.write("/B/x", b"edited")
+        self.cloud.refuse.add(("rename", "/A"))
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.tree(), {"/A": None, "/A/new": b"new", "/A/x": b"edited"})
+        self.crawl()
+        expected = {"/B": None, "/B/new": b"new", "/B/x": b"edited"}
+        self.assertEqual(self.local(), expected)
+        self.cloud.refuse.clear()
+        self.engine.logger.error.reset_mock()
+        self.assert_everywhere(expected)
+
+    def test_name_outside_what_is_synced_is_not_used(self):
+        self.have("/A/", "/A/sub/", "/B/")
+        self.engine.sync_paths = ["/A", "/B"]
+        self.rename("/A/sub", "/B/sub")
+        self.trash("/A")
+        self.rename("/B/sub", "/A")
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.tree(), {"/A": None, "/A/sub": None, "/B": None})
+
+
+if __name__ == "__main__":
+    unittest.main()

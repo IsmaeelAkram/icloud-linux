@@ -219,7 +219,11 @@ With this config:
 - `/Downloads/Large Archive/*` → stubs only; mutations rejected
 - Everything else on iCloud → stubs only; mutations rejected
 
-For a rename or move, both the source and destination must be permitted.
+A stub shows a file's name, size and date. Opening one fails with `EACCES`,
+since its contents are never downloaded.
+
+For a rename or move, both the source and destination must be permitted. A
+folder that has something excluded in it can't be renamed, moved or trashed.
 When you're ready to synchronize an excluded folder, remove it from
 `exclude_paths` and restart the service.
 
@@ -255,7 +259,7 @@ If the file was changed on another device since the last check, both versions ar
 
 ## Deleting Files And The Trash
 
-Deletes made through the mount (`rm`, Shift+Delete, or "Move to Trash" in a file manager) are sent to iCloud Drive's **Recently Deleted**, the same place deletes from a Mac or iCloud.com go. They can be recovered there for about 30 days.
+Deletes made through the mount (`rm`, Shift+Delete, or "Move to Trash" in a file manager) are sent to iCloud Drive's **Recently Deleted**, the same place deletes from a Mac or iCloud.com go. They can be recovered there for about 30 days. If a folder's name was used again before its delete was sent, for example by a folder you moved some of its contents to, you may find it there as `name (replaced <date>)`.
 
 File managers such as GNOME Files, Dolphin and Thunar keep their trash in a `.Trash-<uid>` (or `.Trash`) folder at the top of the mount. That folder is **local-only**:
 
