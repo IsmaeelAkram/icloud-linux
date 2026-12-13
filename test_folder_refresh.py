@@ -108,6 +108,52 @@ class BatchedCrawlTests(FolderTestCase):
         self.assertEqual(len(self.engine._crawl_remote_snapshot()), 40)
         self.assertEqual(list(map(len, drive.requests)), [1, 20, 20])
 
+    def throttle(self, drive):
+        self.engine.THROTTLED_RETRY_SECONDS = self.engine.THROTTLED_CRAWL_PAUSE_SECONDS = 0.01
+
+        def fail(ids):
+            if len(ids) > 1:
+                raise driver.PyiCloudAPIResponseException("THROTTLED", 503)
+        drive.fail = fail
+
+    def test_crawl_gives_up_while_icloud_keeps_throttling(self):
+        drive = self.wide_drive()
+        self.throttle(drive)
+        self.engine.has_persistent_cache = lambda: True
+        for factor in (2, 4, 4):
+            self.assertFalse(self.engine._run_remote_refresh("scheduled"))
+            self.assertEqual(self.engine.refresh_interval_factor, factor)
+        # The root by itself, then batches only: no folder was asked for alone.
+        self.assertEqual([ids for ids in drive.requests if len(ids) == 1], [[ROOT]] * 3)
+        drive.fail = lambda ids: None
+        self.assertTrue(self.engine._run_remote_refresh("scheduled"))
+        self.assertEqual(self.engine.refresh_interval_factor, 1)
+
+    def test_throttled_first_crawl_keeps_going(self):
+        self.throttle(self.wide_drive())
+        self.engine.has_persistent_cache = lambda: False
+        self.assertEqual(len(self.engine._crawl_remote_snapshot()), 120)
+
+    def test_one_batch_at_a_time_after_throttling(self):
+        drive = self.wide_drive(210)
+        self.engine.THROTTLED_RETRY_SECONDS = self.engine.THROTTLED_CRAWL_PAUSE_SECONDS = 0.01
+        refusals, running, most = [], [], []
+
+        def fail(ids):
+            if len(ids) == 1:
+                return
+            if len(refusals) < 8:
+                refusals.append(1)
+                raise driver.PyiCloudAPIResponseException("THROTTLED", 503)
+            running.append(1)
+            most.append(len(running))
+            time.sleep(0.02)
+            running.pop()
+        drive.fail = fail
+        result = {}
+        self.assertEqual(len(self.engine._crawl_remote_snapshot(result=result)), 420)
+        self.assertEqual((result["complete"], max(most)), (True, 1))
+
     def test_folder_missing_from_a_batch_makes_the_crawl_incomplete(self):
         drive = self.wide_drive()
         del drive.folders["d3"]
@@ -368,7 +414,8 @@ class OpenedFolderTests(FolderTestCase):
         self.engine.revalidate_on_open = True
 
     def take(self):
-        return self.engine._take_folders_to_refresh()
+        """What the two folder threads would check now."""
+        return self.engine._take_opened_folders() or self.engine._take_active_folders()
 
     def test_opened_folder_is_due_once_then_again_while_active(self):
         self.engine.note_folder_opened("/a")
@@ -381,6 +428,29 @@ class OpenedFolderTests(FolderTestCase):
         self.engine.active_folders["/a"] -= self.engine.ACTIVE_FOLDER_SECONDS + 1
         self.assertEqual(self.take(), [])
 
+    def test_opened_folder_is_not_held_up_by_a_check_of_active_ones(self):
+        self.engine.ACTIVE_FOLDER_POLL_SECONDS = 0.05
+        fs = self.start({ROOT: [item("n", "new.md"), item("d1", "one", "FOLDER"), item("d2", "two", "FOLDER")],
+                         "d1": [], "d2": []})
+        for path in ("/", "/one", "/two"):
+            self.names(fs, path)
+        slow = []
+
+        def fail(ids):
+            if len(ids) > 1:
+                slow.append(ids)
+                time.sleep(2)
+        self.drive.fail = fail
+        with self.engine.folders_lock:
+            self.engine.folder_listed_at.clear()
+        deadline = time.monotonic() + 5
+        while not slow and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.drive.folders["d1"].append(item("m", "more.md"))
+        names, took = self.names(fs, "/one")
+        self.assertEqual((names, len(slow)), (["more.md"], 1))
+        self.assertLess(took, 0.8)
+
     def test_walking_the_whole_drive_is_bounded(self):
         for n in range(1000):
             self.engine.note_folder_opened(f"/{n}")
@@ -391,6 +461,7 @@ class OpenedFolderTests(FolderTestCase):
                 break
             self.assertLessEqual(len(paths), self.engine.FOLDERS_PER_REQUEST)
             taken += len(paths)
+            self.engine.folder_listed_at.update(dict.fromkeys(paths, time.monotonic()))
         self.assertLessEqual(taken, self.engine.OPENED_FOLDER_LIMIT + self.engine.ACTIVE_FOLDER_LIMIT)
 
     def test_ignored_when_not_wanted(self):
@@ -405,6 +476,84 @@ class OpenedFolderTests(FolderTestCase):
         self.engine.revalidate_on_open, self.engine.auto_sync = True, False
         self.engine.note_folder_opened("/wanted")
         self.assertEqual(self.take(), [])
+
+    def start(self, folders):
+        self.use_drive(folders)
+        self.engine.remote_refresh_interval_seconds = 3600
+        self.engine.has_persistent_cache = lambda: False
+        self.engine._start_background_threads()
+        fs = driver.ICloudFS.__new__(driver.ICloudFS)
+        fs.mirror, fs.sync_engine, fs.logger = self.mirror, self.engine, self.logger
+        fs._log_file_op = Mock()
+        return fs
+
+    def names(self, fs, path="/"):
+        started = time.monotonic()
+        names = [entry.name for entry in fs.readdir(path, 0)][2:]
+        return names, time.monotonic() - started
+
+    def test_opening_a_folder_shows_what_is_on_icloud_now(self):
+        fs = self.start({ROOT: [item("n", "new.md")]})
+        self.assertEqual(self.names(fs)[0], ["new.md"])
+        self.drive.folders[ROOT].append(item("m", "more.md"))
+        self.engine.folder_listed_at["/"] -= self.engine.FOLDER_FRESH_SECONDS
+        self.assertEqual(self.names(fs)[0], ["more.md", "new.md"])
+
+    def test_slow_check_doesnt_hold_up_folders(self):
+        self.engine.FOLDER_WAIT_SECONDS = 0.3
+        self.engine.FOLDER_QUICK_SECONDS = 0.5
+        fs = self.start({ROOT: [item("n", "new.md")]})
+        self.drive.fail = lambda ids: time.sleep(1)
+        names, took = self.names(fs)
+        self.assertEqual(names, [])
+        self.assertLess(took, 0.8)
+        self.assertLess(self.names(fs)[1], 0.2)  # Not again so soon.
+        deadline = time.monotonic() + 5
+        while not self.paths() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.paths(), ["/new.md"])  # It still arrived.
+
+    def test_opens_wait_again_after_a_check_that_was_only_just_too_slow(self):
+        self.engine.FOLDER_WAIT_SECONDS = 0.3
+        fs = self.start({ROOT: []})
+        self.drive.fail = lambda ids: time.sleep(0.5)
+        self.assertEqual(self.names(fs)[0], [])
+        self.assertGreater(self.engine.folder_no_wait_until, 0)
+        deadline = time.monotonic() + 5
+        while self.engine.folders_checking and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.drive.fail = lambda ids: None
+        self.drive.folders[ROOT].append(item("n", "new.md"))
+        self.engine.folder_listed_at.clear()
+        self.assertEqual(self.names(fs)[0], ["new.md"])
+
+    def test_walking_many_folders_waits_for_the_first_few_only(self):
+        self.engine.FOLDER_WAIT_SECONDS = 0.05
+        self.engine.FOLDER_SLOW_SECONDS = 0
+        for n in range(50):
+            self.engine.note_folder_opened(f"/{n}")
+        started = time.monotonic()
+        for n in range(50):
+            self.engine.wait_for_folder_check(f"/{n}")
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(len(self.engine.folder_waits), self.engine.FOLDER_WAITS_LIMIT)
+
+    def test_failed_check_ends_the_wait_and_throttling_pauses_checks(self):
+        self.engine.THROTTLED_RETRY_SECONDS = 0.01
+        fs = self.start({ROOT: []})
+
+        def fail(ids):
+            raise driver.PyiCloudAPIResponseException("THROTTLED", 503)
+        self.drive.fail = fail
+        self.assertLess(self.names(fs)[1], 0.8)
+        asked = len(self.drive.requests)
+        self.engine.folder_listed_at.clear()
+        self.assertLess(self.names(fs)[1], 0.1)
+        self.assertEqual((self.take(), len(self.drive.requests)), ([], asked))
+        self.engine.folder_checks_paused_until = 0
+        self.drive.fail = lambda ids: None
+        self.names(fs)
+        self.assertGreater(len(self.drive.requests), asked)
 
     def test_opening_the_root_lists_it_in_the_background(self):
         self.use_drive({ROOT: [item("n", "new.md")]})

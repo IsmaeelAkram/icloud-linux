@@ -19,7 +19,11 @@ conflict_mode: "copy"
 # Push local changes to iCloud every N seconds.
 upload_interval_seconds: 30
 
-# Refresh remote metadata from iCloud every N seconds.
+# Check the whole iCloud Drive for changes every N seconds. Each check sends
+# one request per 25 folders, so with many folders a longer interval (such as
+# 7200, two hours) is kinder to iCloud, which slows down or refuses clients that
+# ask too much. With revalidate_on_open, folders are also checked when opened.
+# After iCloud refused a check, the driver waits up to four times as long.
 remote_refresh_interval_seconds: 300
 
 # Number of warmup workers. The default keeps iCloud downloads serialized because
@@ -70,12 +74,14 @@ auto_sync: true
 #                   error or timeout the cached copy is served as before. Files with
 #                   unsynced local edits are never touched.
 #                   Opening a folder also re-lists it in the background, and
-#                   again about once a minute while it is in use. The folder
-#                   opens at once, so changes (and its deletion on another
-#                   device) show up the next time it is read.
+#                   again about once a minute while it is in use. Opening
+#                   a folder waits up to two seconds for iCloud's answer; if
+#                   that takes longer, or many folders are opened in a row,
+#                   changes show up the next time the folder is read.
 revalidate_on_open: false
 # Skip re-checking the same file or folder if it was checked within this many seconds
-# (keeps file managers and thumbnailers from hammering iCloud).
+# (keeps file managers and thumbnailers from hammering iCloud). A folder that is
+# opened again is re-checked after at most 10 seconds.
 revalidate_ttl_seconds: 30
 
 # FUSE options
