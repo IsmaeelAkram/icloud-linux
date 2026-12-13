@@ -112,7 +112,7 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
         self.add_local_entry("/note.md", "file", "old", dirty=True)
         self.begin_crawl()
         self.upload("/note.md", "new")
-        later = int(time.time()) + 10
+        later = int(time.time()) + self.engine.LISTING_MEMORY_SECONDS + 10
 
         self.apply(meta("/note.md", "newer", size=9, etag="etag-3"), started=later)
 

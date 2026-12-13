@@ -502,7 +502,7 @@ class CrawlSafetyTests(EngineTestCase):
             with self.assertRaises(CrawlAborted):
                 self.engine._crawl_remote_snapshot()
 
-        self.assertEqual(len(executors), 4)
+        self.assertEqual(len(executors), 8)  # Two per crawl.
         for executor in executors:
             executor.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
 

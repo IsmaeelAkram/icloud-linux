@@ -17,9 +17,9 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, wait as wait_for_futures
 
 import fuse
 import pyicloud.exceptions
@@ -49,6 +49,8 @@ fuse.fuse_python_api = (0, 2)
 
 
 ROOT_DRIVEWSID = "FOLDER::com.apple.CloudDocs::root"
+# What iCloud gives as the parent of an item in Recently Deleted.
+TRASH_PARENT_ID = "TRASH_ROOT"
 DIRECTORY_NODE_TYPES = {"folder", "app_library"}
 IO_CHUNK_SIZE = 1024 * 1024
 
@@ -396,6 +398,8 @@ class SyncState:
                 );
                 CREATE INDEX IF NOT EXISTS idx_entries_remote_drivewsid
                     ON entries(remote_drivewsid);
+                CREATE INDEX IF NOT EXISTS idx_entries_parent_path
+                    ON entries(parent_path);
                 CREATE INDEX IF NOT EXISTS idx_entries_dirty
                     ON entries(dirty, tombstone);
                 CREATE TABLE IF NOT EXISTS pending_ops (
@@ -489,6 +493,13 @@ class SyncState:
         with self.lock:
             rows = self.conn.execute("SELECT * FROM entries ORDER BY path").fetchall()
         return [self._decode_entry(dict(row)) for row in rows]
+
+    def list_children(self, parent_path):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM entries WHERE parent_path = ? ORDER BY path", (parent_path,)
+            ).fetchall()
+        return [self._decode_entry(row_to_dict(row)) for row in rows]
 
     def count_entries(self):
         with self.lock:
@@ -1014,6 +1025,25 @@ class CrawlAborted(RuntimeError):
 class ICloudSyncEngine:
     # How long the remote crawl waits for one folder listing before skipping it.
     CRAWL_FOLDER_TIMEOUT_SECONDS = 60
+    # iCloud lists several folders per request. The crawl sends this many
+    # requests at once, each for this many folders.
+    CRAWL_PARALLEL_REQUESTS = 4
+    FOLDERS_PER_REQUEST = 25
+    # How long to use pyicloud's drive object before asking for it again (see drive).
+    DRIVE_RENEW_SECONDS = 600
+    # Wait this long before repeating a request that iCloud throttled.
+    THROTTLED_RETRY_SECONDS = 3
+    # With revalidate_on_open, a folder is re-listed when it is opened, and
+    # then this often while it stays active (opened in the last half hour).
+    ACTIVE_FOLDER_SECONDS = 1800
+    ACTIVE_FOLDER_INTERVAL_SECONDS = 60
+    ACTIVE_FOLDER_LIMIT = 50
+    # A program that walks the whole drive opens every folder. Past this many
+    # waiting folders, the rest are left to the next full crawl.
+    OPENED_FOLDER_LIMIT = 200
+    # How long to remember when items were listed or retired, beyond the start
+    # of the latest crawl: longer than any folder refresh takes.
+    LISTING_MEMORY_SECONDS = 600
 
     def __init__(
         self,
@@ -1090,9 +1120,45 @@ class ICloudSyncEngine:
         # {drivewsid: when} for remote items this driver deleted or replaced, or
         # saw replaced. A crawl that was already running may have listed them.
         self.retired_remote_ids = {}
+        # {drivewsid: when} the newest applied listing of an item was requested,
+        # so that an older listing applied later can't undo it.
+        self.listed_at = {}
+        # {drivewsid: (etag, size iCloud reports)} for files whose complete
+        # download has another size, as packages do.
+        self.odd_sizes = {}
         self.retired_lock = threading.Lock()
+        # Held while listings are applied, so a crawl and a folder refresh
+        # never interleave.
+        self.apply_lock = threading.Lock()
+        # Paths being uploaded, created or moved right now: iCloud may already
+        # list the result before it is recorded here.
+        self.syncing_paths = set()
+        # Folders to re-list: {path: when last opened}, {path: when last listed}
+        # (both monotonic), and those waiting for their first listing.
+        self.active_folders = {}
+        self.folder_listed_at = {}
+        self.opened_folders = {}
+        self.drive_lock = threading.Lock()
+        self.known_drive = None
+        self.drive_renew_at = 0
+        self.folders_lock = threading.Lock()
+        self.folder_opened_event = threading.Event()
         self.revalidate_lock = threading.Lock()
         self.revalidate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-revalidate")
+
+    @property
+    def drive(self):
+        """pyicloud's drive object.
+
+        Use this, not api.drive: every read of that sends at least one request
+        to iCloud, to check that the session may still use iCloud Drive. Here
+        that happens now and then, and after the session was refused.
+        """
+        with self.drive_lock:
+            if self.known_drive is None or time.monotonic() >= self.drive_renew_at:
+                self.known_drive = self.api.drive
+                self.drive_renew_at = time.monotonic() + self.DRIVE_RENEW_SECONDS
+            return self.known_drive
 
     def _log_sync(self, event, level=logging.INFO, **fields):
         details = " ".join(f"{key}={value!r}" for key, value in fields.items() if value is not None)
@@ -1145,6 +1211,12 @@ class ICloudSyncEngine:
         upload_thread.start()
         refresh_thread.start()
         self.threads.extend([upload_thread, refresh_thread])
+        if self.revalidate_on_open:
+            folder_thread = threading.Thread(
+                target=self._folder_refresh_loop, name="icloud-folder-refresh", daemon=True
+            )
+            folder_thread.start()
+            self.threads.append(folder_thread)
 
     def shutdown(self):
         with self.shutdown_lock:
@@ -1153,6 +1225,7 @@ class ICloudSyncEngine:
             self.is_shutdown = True
             self.stop_event.set()
             self.refresh_now_event.set()
+            self.folder_opened_event.set()
             with self.downloads_lock:
                 timers = list(self.download_retry_timers.values())
                 self.download_retry_timers.clear()
@@ -1327,6 +1400,7 @@ class ICloudSyncEngine:
                     stats.st_size,
                     expected_size,
                 )
+                self.odd_sizes[entry["remote_drivewsid"]] = (entry["remote_etag"], expected_size)
             checksum = self.mirror.file_sha256(path)
             self.state.mark_hydrated(path, checksum, stats.st_size, int(stats.st_mtime))
             self._note_api_ok(request_started)
@@ -1369,6 +1443,7 @@ class ICloudSyncEngine:
         parent_path = os.path.dirname(path) or "/"
         name = os.path.basename(path)
         request_started = time.monotonic()
+        listed_at = time.time()
         try:
             future = self.revalidate_executor.submit(self._refresh_child_meta, parent_path, name)
             meta = future.result(timeout=self.revalidate_timeout_seconds)
@@ -1408,9 +1483,7 @@ class ICloudSyncEngine:
                 self._retire_remote_id(fresh["remote_drivewsid"])
             changed = (
                 replaced
-                or fresh["remote_etag"] != meta["remote_etag"]
-                or fresh["size"] != meta["size"]
-                or fresh["mtime"] != meta["mtime"]
+                or self._remote_file_changed(fresh, meta)
             )
             if not changed:
                 self._log_sync("revalidate-fresh", level=logging.DEBUG, path=path)
@@ -1422,6 +1495,7 @@ class ICloudSyncEngine:
                 old_etag=fresh["remote_etag"],
                 new_etag=meta["remote_etag"],
             )
+            self._note_listed(meta["remote_drivewsid"], listed_at)
             # Point the entry at the new remote version but leave the old bytes
             # on disk; ensure_local_file replaces them atomically on success.
             self.state.upsert_entry(
@@ -1462,21 +1536,141 @@ class ICloudSyncEngine:
         CrawlAborted if the engine stops during the crawl.
         """
         crawl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
+        batch_executor = ThreadPoolExecutor(
+            max_workers=self.CRAWL_PARALLEL_REQUESTS, thread_name_prefix="icloud-crawl-batch"
+        )
         try:
-            return self._crawl_folders(crawl_executor, result)
+            return self._crawl_folders(crawl_executor, result, batch_executor)
         finally:
             # Don't wait: a listing that timed out may still be running.
-            try:
-                crawl_executor.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                crawl_executor.shutdown(wait=False)
+            for pool in (crawl_executor, batch_executor):
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    pool.shutdown(wait=False)
 
-    def _crawl_folders(self, crawl_executor, result):
+    def _list_folders(self, nodes):
+        """List several folders in one request.
+
+        Returns {drivewsid: children} for the folders iCloud answered for; a
+        folder it could not list is left out. Raises if the request failed.
+        """
+        return self._folder_children(self._request_folders(nodes))
+
+    def _folder_children(self, answers):
+        return {
+            remote_id: [DriveNode(self.drive, item) for item in data["items"]]
+            for remote_id, data in answers.items()
+            if data.get("drivewsid") == remote_id and isinstance(data.get("items"), list)
+        }
+
+    @staticmethod
+    def _answer_says_gone(data):
+        """Return True if iCloud's answer for a folder says it was deleted."""
+        return data.get("parentId") == TRASH_PARENT_ID or data.get("status") == "ID_INVALID"
+
+    def _request_folders(self, nodes):
+        """Ask iCloud about several folders at once; return {drivewsid: its answer}."""
+        payload = []
+        for node in nodes:
+            item = {"drivewsid": node.data["drivewsid"], "partialData": False}
+            if node.data.get("shareID"):
+                item["shareID"] = node.data["shareID"]
+            payload.append(item)
+        drive = self.drive
+
+        def request():
+            response = drive.session.post(
+                drive.service_root + "/retrieveItemDetailsInFolders",
+                params=drive.params,
+                json=payload,
+                allow_redirects=False,
+                timeout=self.CRAWL_FOLDER_TIMEOUT_SECONDS,
+            )
+            drive._raise_if_error(response)
+            return response
+
+        try:
+            response = request()
+        except PyiCloudAPIResponseException as exc:
+            if _error_status_code(exc) not in (429, 503) or self.stop_event.wait(self.THROTTLED_RETRY_SECONDS):
+                raise
+            response = request()
+        data = response.json()
+        # Answers come in the order asked; one for an unknown id doesn't repeat it.
+        if not isinstance(data, list) or len(data) != len(nodes):
+            return {item["drivewsid"]: item for item in data if isinstance(item, dict) and item.get("drivewsid")}
+        return {
+            node.data["drivewsid"]: item for node, item in zip(nodes, data)
+            if isinstance(item, dict) and item.get("drivewsid") in (None, node.data["drivewsid"])
+        }
+
+    def _list_ahead(self, batch_executor, queue):
+        """List the next folders in *queue* in batches.
+
+        Returns {drivewsid: (children, requested at)}. Folders missing from it,
+        for whatever reason, are for the caller to list one at a time, which
+        also decides how a failure is handled.
+        """
+        nodes = []
+        for node, _path in queue:
+            if len(nodes) >= self.CRAWL_PARALLEL_REQUESTS * self.FOLDERS_PER_REQUEST:
+                break
+            if isinstance(node, DriveNode):
+                nodes.append(node)
+        if len(nodes) < 2:
+            return {}
+
+        def request(batch):
+            listed_at, started = time.time(), time.monotonic()
+            children = self._list_folders(batch)
+            self._note_api_ok(started)
+            return {remote_id: (items, listed_at) for remote_id, items in children.items()}
+
+        size = self.FOLDERS_PER_REQUEST
+        futures = [
+            batch_executor.submit(request, nodes[start:start + size]) for start in range(0, len(nodes), size)
+        ]
+        # The request has its own timeout, but that only limits each wait for data.
+        deadline = time.monotonic() + self.CRAWL_FOLDER_TIMEOUT_SECONDS + 5
+        while not all(future.done() for future in futures) and time.monotonic() < deadline:
+            if self.stop_event.is_set():
+                raise CrawlAborted("stopping")
+            wait_for_futures(futures, timeout=0.5)
+        ahead = {}
+        for future in futures:
+            if not future.done():
+                self.logger.warning("Timed out listing a batch of folders; listing them one at a time")
+            elif future.exception() is not None:
+                self.logger.warning(
+                    "Could not list a batch of folders (%s); listing them one at a time",
+                    _error_summary(future.exception()),
+                )
+            else:
+                ahead.update(future.result())
+        return ahead
+
+    def _crawl_wants(self, path):
+        """Return True if the crawl should list the folder at *path*.
+
+        If sync_paths is set, only folders on the way to or inside one of them
+        are listed, not the whole iCloud Drive.
+        """
+        if self.sync_paths is None or path == "/":
+            return True
+        path = path.rstrip("/")
+        for sync_path in self.sync_paths:
+            sync_path = sync_path.rstrip("/")
+            if sync_path == path or sync_path.startswith(path + "/") or path.startswith(sync_path + "/"):
+                return True
+        return False
+
+    def _crawl_folders(self, crawl_executor, result, batch_executor):
         self.logger.info("Starting remote metadata crawl")
         snapshot = {}
         queue = deque()
         try:
-            root = self.api.drive.root
+            root = self.drive.root
         except Exception as exc:
             raise RemoteCrawlError(f"Could not read the iCloud Drive root: {exc}") from exc
         queue.append((root, "/"))
@@ -1485,16 +1679,28 @@ class ICloudSyncEngine:
         scanned_folders = 0
         failed_folders = []
         FOLDER_TIMEOUT = self.CRAWL_FOLDER_TIMEOUT_SECONDS
+        ahead = {}
+        # Folders at the front of the queue that a batch has already been tried for.
+        tried_ahead = 0
 
         while queue:
             if self.stop_event.is_set():
                 raise CrawlAborted("stopping")
+            if not tried_ahead:
+                ahead = self._list_ahead(batch_executor, queue)
+                tried_ahead = min(len(queue), self.CRAWL_PARALLEL_REQUESTS * self.FOLDERS_PER_REQUEST)
+            tried_ahead -= 1
             node, path = queue.popleft()
             scanned_folders += 1
             listing_started = time.monotonic()
+            listed_at = time.time()
+            batched = ahead.pop(node.data["drivewsid"], None) if isinstance(node, DriveNode) else None
             try:
-                future = crawl_executor.submit(node.get_children, True)
-                children = future.result(timeout=FOLDER_TIMEOUT)
+                if batched is not None:
+                    children, listed_at = batched
+                else:
+                    future = crawl_executor.submit(node.get_children, True)
+                    children = future.result(timeout=FOLDER_TIMEOUT)
             except (TimeoutError, FuturesTimeoutError) as exc:
                 # Before Python 3.11, Future.result() raises
                 # concurrent.futures.TimeoutError, not the builtin TimeoutError.
@@ -1520,7 +1726,8 @@ class ICloudSyncEngine:
                 failed_folders.append(path)
                 self.logger.error("Failed to enumerate %s: %s", path, exc)
                 continue
-            self._note_api_ok(listing_started)
+            if batched is None:
+                self._note_api_ok(listing_started)
 
             for child in children:
                 child_path = "/" + child.name if path == "/" else path.rstrip("/") + "/" + child.name
@@ -1528,23 +1735,9 @@ class ICloudSyncEngine:
                     # Local-only desktop trash; never mirrored from iCloud.
                     continue
                 meta = self._node_to_meta(child, child_path)
+                meta["listed_at"] = listed_at
                 snapshot[meta["remote_drivewsid"]] = meta
-                if self._is_directory_type(meta["type"]):
-                    # If sync_paths is set, only recurse into directories that are
-                    # on the path to or inside a sync_path. This avoids crawling
-                    # the entire iCloud Drive when only /Downloads is needed.
-                    if self.sync_paths is not None:
-                        should_recurse = False
-                        for sp in self.sync_paths:
-                            sp = sp.rstrip("/")
-                            cp = child_path.rstrip("/")
-                            # Recurse if child is a prefix of sync_path (ancestor)
-                            # or if child is inside sync_path (descendant)
-                            if sp.startswith(cp + "/") or sp == cp or cp.startswith(sp + "/"):
-                                should_recurse = True
-                                break
-                        if not should_recurse:
-                            continue
+                if self._is_directory_type(meta["type"]) and self._crawl_wants(child_path):
                     queue.append((child, child_path))
 
             now = time.time()
@@ -1585,35 +1778,55 @@ class ICloudSyncEngine:
             )
         return snapshot
 
-    def _retire_remote_id(self, remote_drivewsid):
-        """Note that a remote item id is gone, for a crawl that may have listed it before."""
+    def _retire_remote_id(self, remote_drivewsid, when=None):
+        """Note that a remote item id is gone, for a listing that may have seen it before."""
         if remote_drivewsid:
             with self.retired_lock:
-                self.retired_remote_ids[remote_drivewsid] = time.time()
+                self.retired_remote_ids[remote_drivewsid] = time.time() if when is None else when
 
-    def _retired_since(self, crawl_started_at):
-        """Return the ids retired since that crawl started, and forget older ones."""
-        if crawl_started_at is None:
-            return set()
+    def _note_listed(self, remote_drivewsid, listed_at):
         with self.retired_lock:
-            self.retired_remote_ids = {
-                remote_id: when
-                for remote_id, when in self.retired_remote_ids.items()
-                if when >= crawl_started_at
-            }
-            return set(self.retired_remote_ids)
+            if listed_at > self.listed_at.get(remote_drivewsid, 0):
+                self.listed_at[remote_drivewsid] = listed_at
 
-    def _stale_listing_reason(self, meta, existing, retired, skipped_dirs, crawl_started_at):
+    def _forget_old_listings(self, crawl_started_at):
+        """Drop what no listing still to be applied can be older than."""
+        oldest = crawl_started_at - self.LISTING_MEMORY_SECONDS
+        with self.retired_lock:
+            for known in (self.retired_remote_ids, self.listed_at):
+                for remote_id in [remote_id for remote_id, when in known.items() if when < oldest]:
+                    del known[remote_id]
+
+    @contextmanager
+    def _syncing(self, path):
+        self.syncing_paths.add(path)
+        try:
+            yield
+        finally:
+            self.syncing_paths.discard(path)
+
+    def _stale_listing_reason(self, meta, existing, skipped_dirs, crawl_started_at):
         """Say why a crawl's *meta* is older than what is already known, or return None.
 
         A crawl can take hours. An upload replaces the remote item, so a listing
         from before it names an item that no longer exists; applying it would
         swap the good local copy for a placeholder that can't be downloaded.
         """
+        if meta["path"] in self.syncing_paths:
+            return "path-syncing"
         if crawl_started_at is None:
             return None
-        if meta["remote_drivewsid"] in retired:
+        # The request for this listing may have been sent long after the crawl
+        # began. Its paths are still built from folders listed earlier, so the
+        # checks on paths below compare with the start of the crawl.
+        listed_at = meta.get("listed_at") or crawl_started_at
+        with self.retired_lock:
+            retired_at = self.retired_remote_ids.get(meta["remote_drivewsid"])
+            newest = self.listed_at.get(meta["remote_drivewsid"])
+        if retired_at is not None and retired_at >= listed_at:
             return "replaced-or-deleted"
+        if newest is not None and newest > listed_at:
+            return "listed-later"
 
         def synced_since(entry):
             return (entry.get("last_synced_at") or 0) >= crawl_started_at
@@ -1645,26 +1858,43 @@ class ICloudSyncEngine:
         detached (kept without their remote identity) and conflicts, plus
         "samples", the names of up to three of them.
         """
-        remote_ids = set(snapshot.keys())
-        applied = {"added": 0, "changed": 0, "removed": 0, "detached": 0, "conflicts": 0, "samples": []}
+        with self.apply_lock:
+            applied = self._apply_listed(snapshot, crawl_started_at)
+            self._apply_crawl_deletions(set(snapshot), applied, crawl_started_at, crawl)
+        if crawl_started_at is not None:
+            self._forget_old_listings(crawl_started_at)
+        return applied
 
-        def count(kind, path):
-            applied[kind] += 1
-            if len(applied["samples"]) < 3:
-                applied["samples"].append(os.path.basename(path))
+    @staticmethod
+    def _count_applied(applied, kind, path):
+        applied[kind] += 1
+        if len(applied["samples"]) < 3:
+            applied["samples"].append(os.path.basename(path))
+
+    def _apply_listed(self, snapshot, crawl_started_at):
+        """Add and update the entries in *snapshot*. The caller holds apply_lock."""
+        applied = {"added": 0, "changed": 0, "removed": 0, "detached": 0, "conflicts": 0, "samples": []}
 
         skipped_dirs = set()
         for meta in snapshot.values():
             existing = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
             # Looked up for each entry: uploads continue while this loop runs.
-            stale = self._stale_listing_reason(
-                meta, existing, self._retired_since(crawl_started_at), skipped_dirs, crawl_started_at
-            )
+            stale = self._stale_listing_reason(meta, existing, skipped_dirs, crawl_started_at)
             if stale:
-                if self._is_directory_type(meta["type"]):
+                # What is in a folder still at that path is judged by itself.
+                if self._is_directory_type(meta["type"]) and (
+                    existing is None or existing["path"] != meta["path"]
+                ):
                     skipped_dirs.add(meta["path"])
-                self._log_sync("remote-stale-skipped", path=meta["path"], reason=stale)
+                self._log_sync(
+                    "remote-stale-skipped",
+                    level=logging.DEBUG if stale == "listed-later" else logging.INFO,
+                    path=meta["path"],
+                    reason=stale,
+                )
                 continue
+            if meta.get("listed_at"):
+                self._note_listed(meta["remote_drivewsid"], meta["listed_at"])
             if existing and existing["dirty"] and self._entry_conflicts(existing, meta):
                 self._resolve_conflict(existing)
                 applied["conflicts"] += 1
@@ -1676,15 +1906,18 @@ class ICloudSyncEngine:
                     self._resolve_conflict(path_entry)
                     applied["conflicts"] += 1
                 self._materialize_remote_entry(meta)
-                count("added", meta["path"])
+                self._count_applied(applied, "added", meta["path"])
                 continue
 
             if existing["dirty"]:
                 continue
 
             if self._refresh_clean_entry(existing, meta):
-                count("changed", meta["path"])
+                self._count_applied(applied, "changed", meta["path"])
+        return applied
 
+    def _apply_crawl_deletions(self, remote_ids, applied, crawl_started_at, crawl):
+        """Remove what a complete crawl did not find. The caller holds apply_lock."""
         if crawl is not None and not crawl.get("complete", True):
             # Anything under a folder that could not be listed is missing from
             # the snapshot but may still exist remotely. Only a complete crawl
@@ -1695,7 +1928,7 @@ class ICloudSyncEngine:
                 crawl.get("folders_failed"),
                 crawl.get("folders"),
             )
-            return applied
+            return
 
         for entry in self.state.list_entries():
             remote_id = entry["remote_drivewsid"]
@@ -1725,6 +1958,9 @@ class ICloudSyncEngine:
                     entry["path"],
                 )
                 continue
+            if crawl_started_at is not None and self.listed_at.get(remote_id, 0) >= crawl_started_at:
+                # Added by a folder refresh after the crawl had listed that folder.
+                continue
             if self._is_directory_type(entry["type"]) and self.state.has_unsynced_descendants(entry["path"]):
                 # Removing the folder would delete those changes with it. Keep
                 # it without its remote identity, so the upload pass creates it
@@ -1740,8 +1976,7 @@ class ICloudSyncEngine:
             self.logger.info("Removing clean path deleted remotely: %s", entry["path"])
             self.mirror.remove_tree(entry["path"])
             self.state.remove_subtree(entry["path"])
-            count("removed", entry["path"])
-        return applied
+            self._count_applied(applied, "removed", entry["path"])
 
     def _materialize_remote_entry(self, meta):
         local_path = meta["path"]
@@ -1770,6 +2005,31 @@ class ICloudSyncEngine:
         if meta["type"] == "file" and not hydrated:
             self._schedule_download(local_path)
 
+    def _remote_file_changed(self, entry, meta):
+        """Return True if *meta* describes another version of a file than *entry*."""
+        if entry["remote_etag"] != meta["remote_etag"] or entry["mtime"] != meta["mtime"]:
+            return True
+        if entry["size"] == meta["size"]:
+            return False
+        # Downloading the same version again would give the same size again.
+        return self.odd_sizes.get(meta["remote_drivewsid"]) != (meta["remote_etag"], meta["size"])
+
+    @staticmethod
+    def _already_recorded(entry, meta):
+        """Return True if writing *meta* to the clean *entry* would change nothing.
+
+        Each write is its own disk transaction, and a crawl brings every item
+        in the drive, nearly all of them unchanged.
+        """
+        if entry is None or entry["dirty"] or entry["tombstone"] or entry["synced_path"] != meta["path"]:
+            return False
+        # An unequal size was judged by _remote_file_changed() already.
+        ignored = {"listed_at", "size"}
+        if meta["type"] != "file":
+            # iCloud gives folders no modification time; meta has the current time.
+            ignored.add("mtime")
+        return all(entry.get(key) == value for key, value in meta.items() if key not in ignored)
+
     def _refresh_clean_entry(self, entry, meta):
         """Bring a clean entry up to date with *meta*; return True if it was renamed or changed."""
         oldpath = entry["path"]
@@ -1787,6 +2047,8 @@ class ICloudSyncEngine:
 
         if self._is_directory_type(meta["type"]):
             self.mirror.ensure_dir(newpath)
+            if self._already_recorded(entry, meta):
+                return renamed
             self.state.upsert_entry(
                 {
                     **meta,
@@ -1800,12 +2062,7 @@ class ICloudSyncEngine:
             )
             return renamed
 
-        should_replace = (
-            entry is None
-            or entry["remote_etag"] != meta["remote_etag"]
-            or entry["size"] != meta["size"]
-            or entry["mtime"] != meta["mtime"]
-        )
+        should_replace = entry is None or self._remote_file_changed(entry, meta)
         hydrated = bool(entry and entry["hydrated"] and not should_replace)
         if should_replace:
             self._log_sync(
@@ -1817,6 +2074,10 @@ class ICloudSyncEngine:
             )
             self.mirror.materialize_placeholder(newpath, meta["size"], meta["mtime"])
             hydrated = meta["size"] == 0
+        elif self._already_recorded(entry, meta):
+            if not hydrated:
+                self._schedule_download(newpath)
+            return renamed
         self.state.upsert_entry(
             {
                 **meta,
@@ -1918,6 +2179,7 @@ class ICloudSyncEngine:
             category = classify_icloud_error(exc)
             where = op if path is None else "%s %s" % (op, path)
             if category in ("auth", "terms"):
+                self.drive_renew_at = 0
                 with self.api_state_lock:
                     newly_expired = self.auth_expired_since is None
                     if newly_expired:
@@ -2168,6 +2430,208 @@ class ICloudSyncEngine:
                 break
             self._run_remote_refresh("manual" if manual else "scheduled")
 
+    def note_folder_opened(self, path):
+        """Have the folder at *path* re-listed soon. Runs on FUSE threads: never waits for iCloud."""
+        if not self.revalidate_on_open or not self.auto_sync or self.is_shutdown:
+            return
+        if self.auth_expired_since is not None or is_desktop_trash_path(path) or not self._crawl_wants(path):
+            return
+        now = time.monotonic()
+        with self.folders_lock:
+            self.active_folders.pop(path, None)
+            self.active_folders[path] = now  # Last in the dict: most recently opened.
+            while len(self.active_folders) > self.ACTIVE_FOLDER_LIMIT:
+                del self.active_folders[next(iter(self.active_folders))]
+            last = self.folder_listed_at.get(path)
+            if last is not None and now - last < self.revalidate_ttl_seconds:
+                return
+            if path in self.opened_folders or len(self.opened_folders) >= self.OPENED_FOLDER_LIMIT:
+                return
+            self.opened_folders[path] = now
+        self.folder_opened_event.set()
+
+    def _take_folders_to_refresh(self):
+        """Return up to one request's worth of folders that are due, opened ones first."""
+        now = time.monotonic()
+        with self.folders_lock:
+            self.active_folders = {
+                path: opened for path, opened in self.active_folders.items()
+                if now - opened < self.ACTIVE_FOLDER_SECONDS
+            }
+            self.folder_listed_at = {
+                path: listed for path, listed in self.folder_listed_at.items()
+                if now - listed < max(self.ACTIVE_FOLDER_INTERVAL_SECONDS, self.revalidate_ttl_seconds)
+            }
+            due = list(self.opened_folders)
+            due += [
+                path for path in reversed(self.active_folders)
+                if path not in self.opened_folders and path not in self.folder_listed_at
+            ]
+            due = due[:self.FOLDERS_PER_REQUEST]
+            for path in due:
+                self.opened_folders.pop(path, None)
+                self.folder_listed_at[path] = now
+        return due
+
+    def _folder_refresh_loop(self):
+        while not self.stop_event.is_set():
+            self.folder_opened_event.wait(10)
+            self.folder_opened_event.clear()
+            # Opening one folder often opens others: ask for them together.
+            if self.stop_event.wait(0.2):
+                return
+            while not self.stop_event.is_set() and self.auth_expired_since is None:
+                paths = self._take_folders_to_refresh()
+                if not paths:
+                    break
+                try:
+                    self._refresh_folders(paths)
+                except Exception as exc:
+                    self._note_api_error(exc, "folder-refresh")
+                    self.logger.warning("Could not refresh opened folders: %s", _error_summary(exc))
+                    break
+
+    def _folder_to_refresh(self, path):
+        """Return the remote node of a folder that is in sync, or None."""
+        if path == "/":
+            return DriveNode(self.drive, {"drivewsid": ROOT_DRIVEWSID})
+        entry = self.state.get_entry(path)
+        if (
+            not entry
+            or entry["dirty"]
+            or entry["tombstone"]
+            or not entry["remote_drivewsid"]
+            or not self._is_directory_type(entry["type"])
+        ):
+            return None
+        return self._node_from_entry(entry)
+
+    def _refresh_folders(self, paths):
+        """List the folders at *paths* in one request and apply what changed in each.
+
+        Folders that are missing from their parent's listing may have been
+        moved or deleted, so a second request asks about those.
+        """
+        nodes = {path: self._folder_to_refresh(path) for path in paths}
+        nodes = {path: node for path, node in nodes.items() if node is not None}
+        if not nodes:
+            return
+        listed_at, started = time.time(), time.monotonic()
+        answers = self._request_folders(list(nodes.values()))
+        self._note_api_ok(started)
+        listed = self._folder_children(answers)
+        unlisted, parents = [], set()
+        for path, node in nodes.items():
+            remote_id = node.data["drivewsid"]
+            if path != "/" and self._answer_says_gone(answers.get(remote_id, {})):
+                if answers[remote_id].get("parentId") == TRASH_PARENT_ID:
+                    self._remove_gone_folder(path, remote_id, listed_at)
+                else:
+                    # An unknown id: believe it only if the parent doesn't list the folder either.
+                    parents.add(os.path.dirname(path) or "/")
+            elif remote_id in listed:
+                unlisted += self._apply_folder_listing(path, remote_id, listed[remote_id], listed_at)
+        for start in range(0, len(unlisted), self.FOLDERS_PER_REQUEST):
+            if self.stop_event.is_set():
+                return
+            nodes = {path: self._folder_to_refresh(path) for path in unlisted[start:start + self.FOLDERS_PER_REQUEST]}
+            nodes = {path: node for path, node in nodes.items() if node is not None}
+            if not nodes:
+                continue
+            listed_at = time.time()
+            answers = self._request_folders(list(nodes.values()))
+            for path, node in nodes.items():
+                remote_id = node.data["drivewsid"]
+                # One that was moved is left for the next full crawl.
+                if self._answer_says_gone(answers.get(remote_id, {})):
+                    self._remove_gone_folder(path, remote_id, listed_at)
+        if parents - set(paths):
+            self._refresh_folders(sorted(parents - set(paths)))
+
+    def _remove_gone_folder(self, path, remote_id, listed_at):
+        """Remove a folder that iCloud says was deleted, unless something in it still has to upload."""
+        with self.apply_lock:
+            current = self._folder_to_refresh(path)
+            if current is None or current.data["drivewsid"] != remote_id:
+                return
+            entry = self.state.get_entry(path)
+            inside = path.rstrip("/") + "/"
+            if (
+                self.state.has_unsynced_descendants(path)
+                or any(busy == path or busy.startswith(inside) for busy in list(self.syncing_paths))
+                or (entry["last_synced_at"] or 0) >= int(listed_at)
+            ):
+                # The next full crawl keeps such a folder and uploads it again.
+                return
+            self.logger.info(
+                "Removing clean path deleted remotely: %s",
+                path,
+                extra={"icloud_event": "remote-remove", "icloud_fields": {"path": path}},
+            )
+            # A crawl that listed the folder before must not bring it back.
+            self._retire_remote_id(remote_id, listed_at)
+            self.mirror.remove_tree(path)
+            self.state.remove_subtree(path)
+        self._log_sync("folder-refreshed", path=path, removed=1, samples=[os.path.basename(path)])
+
+    def _apply_folder_listing(self, path, remote_id, children, listed_at):
+        """Apply one folder's listing; return the paths of folders that it no longer has."""
+        unlisted = []
+        with self.apply_lock:
+            # It may have been moved, renamed or deleted during the request.
+            current = self._folder_to_refresh(path)
+            if current is None or current.data["drivewsid"] != remote_id:
+                return unlisted
+            snapshot = {}
+            for child in children:
+                child_path = path.rstrip("/") + "/" + child.name
+                if not is_desktop_trash_path(child_path):
+                    meta = self._node_to_meta(child, child_path)
+                    meta["listed_at"] = listed_at
+                    snapshot[meta["remote_drivewsid"]] = meta
+            applied = self._apply_listed(snapshot, int(listed_at))
+            for entry in self.state.list_children(path):
+                if entry["remote_drivewsid"] in snapshot or is_desktop_trash_path(entry["path"]):
+                    continue
+                if entry["type"] == "file":
+                    self._remove_unlisted_file(entry["path"], listed_at, applied)
+                elif entry["remote_drivewsid"]:
+                    unlisted.append(entry["path"])
+        changes = {kind: applied[kind] for kind in ("added", "changed", "removed", "conflicts")}
+        if any(changes.values()):
+            self._log_sync("folder-refreshed", path=path, samples=applied["samples"], **changes)
+        return unlisted
+
+    def _remove_unlisted_file(self, path, listed_at, applied):
+        """Remove a clean file that its folder's listing no longer has."""
+        lock = self._path_lock(path)
+        if not lock.acquire(blocking=False):
+            # Being written or downloaded: the next listing settles it.
+            return
+        try:
+            entry = self.state.get_entry(path)
+            if (
+                not entry
+                or entry["dirty"]
+                or entry["tombstone"]
+                or not entry["remote_drivewsid"]
+                or path in self.syncing_paths
+                or (entry["last_synced_at"] or 0) >= int(listed_at)
+                or self.listed_at.get(entry["remote_drivewsid"], 0) >= listed_at
+            ):
+                return
+            self.logger.info(
+                "Removing clean path deleted remotely: %s",
+                path,
+                extra={"icloud_event": "remote-remove", "icloud_fields": {"path": path}},
+            )
+            self._retire_remote_id(entry["remote_drivewsid"], listed_at)
+            self.mirror.remove_tree(path)
+            self.state.remove_subtree(path)
+            self._count_applied(applied, "removed", path)
+        finally:
+            lock.release()
+
     def sync_dirty_entries(self):
         dirty_entries = [
             entry for entry in self.state.list_dirty_entries()
@@ -2230,6 +2694,10 @@ class ICloudSyncEngine:
         self._log_sync("delete-complete", path=entry["path"])
 
     def _sync_directory(self, entry):
+        with self._syncing(entry["path"]):
+            self._sync_directory_now(entry)
+
+    def _sync_directory_now(self, entry):
         parent_node = self._ensure_remote_parent(entry["path"])
         if parent_node is None:
             return
@@ -2257,6 +2725,10 @@ class ICloudSyncEngine:
             self.logger.error("Failed syncing directory %s: %s", entry["path"], exc)
 
     def _sync_file(self, entry):
+        with self._syncing(entry["path"]):
+            self._sync_file_now(entry)
+
+    def _sync_file_now(self, entry):
         parent_node = self._ensure_remote_parent(entry["path"])
         if parent_node is None:
             return
@@ -2316,7 +2788,7 @@ class ICloudSyncEngine:
             destination = self._remote_node_for_path(new_parent)
             if destination is None:
                 raise RuntimeError(f"Remote parent not available for {new_parent}")
-            self.api.drive.move_nodes_to_node([node], destination)
+            self.drive.move_nodes_to_node([node], destination)
             node = self._refresh_node_by_id(
                 entry["remote_drivewsid"],
                 entry.get("remote_shareid"),
@@ -2347,7 +2819,7 @@ class ICloudSyncEngine:
     def _ensure_remote_parent(self, path):
         parent_path = os.path.dirname(path) or "/"
         if parent_path == "/":
-            return self.api.drive.root
+            return self.drive.root
         parent_entry = self.state.get_entry(parent_path)
         if not parent_entry:
             return None
@@ -2372,15 +2844,15 @@ class ICloudSyncEngine:
 
     def _remote_node_for_path(self, path):
         if path == "/" or path == "":
-            return self.api.drive.root
+            return self.drive.root
         entry = self.state.get_entry(path)
         if not entry or not entry["remote_drivewsid"]:
             return None
         return self._node_from_entry(entry)
 
     def _refresh_node_by_id(self, remote_drivewsid, remote_shareid=None):
-        data = self.api.drive.get_node_data(remote_drivewsid, remote_shareid)
-        return DriveNode(self.api.drive, data)
+        data = self.drive.get_node_data(remote_drivewsid, remote_shareid)
+        return DriveNode(self.drive, data)
 
     def _node_from_entry(self, entry):
         data = {
@@ -2393,7 +2865,7 @@ class ICloudSyncEngine:
             "type": entry.get("type", "file").upper(),
             "name": os.path.basename(entry["path"].rstrip("/")) or "root",
         }
-        return DriveNode(self.api.drive, data)
+        return DriveNode(self.drive, data)
 
     def _node_to_meta(self, node, path):
         data = node.data
@@ -2943,6 +3415,9 @@ class ICloudFS(Fuse):
             return -errno.ENOENT
 
         self._log_file_op("readdir", path, level=logging.DEBUG)
+        if self.sync_engine is not None:
+            # Opt-in (revalidate_on_open): check iCloud in the background.
+            self.sync_engine.note_folder_opened(path)
         entries = [".", ".."] + sorted(self.mirror.listdir(path))
         for entry in entries:
             yield fuse.Direntry(entry)
@@ -2977,6 +3452,7 @@ class ICloudFS(Fuse):
         ):
             # Opt-in (revalidate_on_open): pull a newer remote version, if any,
             # before serving the cached copy. Fails open to the cached copy.
+            self.sync_engine.note_folder_opened(os.path.dirname(path) or "/")
             self.sync_engine.revalidate_file(path)
             return 0
         if entry and entry["type"] == "file" and not entry["hydrated"] and not entry["dirty"]:

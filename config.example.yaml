@@ -69,8 +69,12 @@ auto_sync: true
 #                   the new version is downloaded before the open completes. On any
 #                   error or timeout the cached copy is served as before. Files with
 #                   unsynced local edits are never touched.
+#                   Opening a folder also re-lists it in the background, and
+#                   again about once a minute while it is in use. The folder
+#                   opens at once, so changes (and its deletion on another
+#                   device) show up the next time it is read.
 revalidate_on_open: false
-# Skip re-checking the same file if it was checked within this many seconds
+# Skip re-checking the same file or folder if it was checked within this many seconds
 # (keeps file managers and thumbnailers from hammering iCloud).
 revalidate_ttl_seconds: 30
 
