@@ -405,6 +405,7 @@ class UploadSessionTests(SessionTestCase):
     def test_successful_upload_clears_flag(self):
         self.expire_session()
         _, done = self.watch_warmup_resume()
+        self.add_entry("/docs", "folder")
         self.add_entry("/docs/a.txt", dirty=True, remote_drivewsid=None)
         self.engine._ensure_remote_parent = Mock(return_value=Mock(get_children=Mock(return_value=[])))
         self.engine._refresh_child_meta = Mock(return_value={"remote_drivewsid": "file-1"})

@@ -1778,6 +1778,7 @@ class SavingFilesTests(DesktopTestCase):
             self.assertEqual(self.fs.create(path, 0o644), 0)
         self.assertEqual(self.fs.truncate(path, 0) or 0, 0)
         self.assertEqual(self.fs.write(path, body, 0), len(body))
+        self.assertEqual(self.fs.release(path, os.O_WRONLY), 0)
 
     def _sync(self):
         self.engine.sync_dirty_entries()
@@ -1981,6 +1982,7 @@ class ICloudFSPathPolicyTests(unittest.TestCase):
         return self.state.conn.execute("SELECT COUNT(*) FROM pending_ops").fetchone()[0]
 
     def test_allowed_mutations_are_accepted(self):
+        self._add_entry("/allowed", entry_type="folder")
         self.assertEqual(self.fs.create("/allowed/queued.txt", 0o644), 0)
         self.assertEqual(self.fs.mkdir("/allowed/newdir", 0o755), 0)
         self.assertEqual(self.fs.create("/allowed/newdir/file.txt", 0o644), 0)

@@ -13,13 +13,14 @@ class FakeICloud:
     """iCloud Drive in memory, at the level of pyicloud's DriveService.
 
     As on the real one, two items in a folder never have the same name, a
-    change needs the item's current etag, and refusals come as a status.
+    change needs the item's current etag, a folder gets another one when
+    something is added to it, and refusals come as a status.
     """
 
     service_root, params = "https://drive", {}
 
     def __init__(self):
-        self.items = {ROOT_DRIVEWSID: {"type": "FOLDER", "name": "root", "parent": None}}
+        self.items = {ROOT_DRIVEWSID: {"type": "FOLDER", "name": "root", "parent": None, "structure": 1}}
         self.session = self
         self.log = []  # What was done, as (what, path before it).
         self.refuse = set()  # Such changes are answered with UNKNOWN.
@@ -33,6 +34,7 @@ class FakeICloud:
         self.items[remote_id] = {
             "type": kind, "name": self._free_name(parent, name), "parent": parent, "body": body, "structure": 1, "content": 1,
         }
+        self.items[parent]["structure"] += 1
         return remote_id
 
     def _free_name(self, parent, name):
@@ -76,7 +78,7 @@ class FakeICloud:
 
     def get_node_data(self, remote_id, share_id=None):
         data = self._data(remote_id)
-        if data["type"] == "FOLDER":
+        if data["type"] != "FILE":
             data["items"] = [self._data(child) for child in self._children(remote_id)]
         return data
 
@@ -158,6 +160,7 @@ class CloudTestCase(test_driver.DesktopTestCase):
             self.assertEqual(self.fs.create(path, 0o644), 0)
         self.assertEqual(self.fs.truncate(path, 0), 0)
         self.assertEqual(self.fs.write(path, body, 0), len(body))
+        self.assertEqual(self.fs.release(path, os.O_WRONLY), 0)
 
     def rename(self, oldpath, newpath):
         self.assertEqual(self.fs.rename(oldpath, newpath), 0)
@@ -874,6 +877,49 @@ class ExchangedNameTests(CloudTestCase):
         self.rename("/B/sub", "/A")
         self.engine.sync_dirty_entries()
         self.assertEqual(self.cloud.tree(), {"/A": None, "/A/sub": None, "/B": None})
+
+
+class TouchedFolderTests(CloudTestCase):
+    """Programs that copy or unpack a folder set its time when everything is in it."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/App/", "/App/x")
+        self.cloud.items[self.cloud.find("/App")]["type"] = "APP_LIBRARY"
+        self.crawl()
+        self.assertEqual(self.state.get_entry("/App")["type"], "app_library")
+        self.expected = {path: body for folder in ("/A", "/App") for path, body in (
+            (folder, None), (folder + "/new", b"new"), (folder + "/x", folder.encode() + b"/x"))}
+
+    def add_files(self):
+        for folder in ("/A", "/App"):
+            self.write(folder + "/new", b"new")
+        self.engine.sync_dirty_entries()
+
+    def assert_nothing_was_sent_twice(self):
+        self.assert_everywhere(self.expected)
+        self.assertEqual(self.cloud.log, [("upload", "/A/new"), ("upload", "/App/new")])
+        self.engine.logger.error.assert_not_called()
+
+    def test_time_of_a_folder_is_not_sent(self):
+        self.add_files()
+        for folder in ("/A", "/App"):
+            self.assertEqual(self.fs.utime(folder, (1, 1)), 0)
+            self.assertEqual(self.fs.getattr(folder).st_mtime, 1)
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assert_nothing_was_sent_twice()
+
+    def test_folders_that_were_marked_as_changed(self):
+        self.add_files()
+        for check_first in (True, False):
+            with self.subTest(check_first=check_first):
+                for folder in ("/A", "/App"):
+                    self.state.mark_dirty(folder)
+                if check_first:
+                    self.assertEqual(self.crawl()["conflicts"], 0)
+                self.engine.sync_dirty_entries()
+                self.assertEqual(self.state.list_dirty_entries(), [])
+                self.assert_nothing_was_sent_twice()
 
 
 if __name__ == "__main__":

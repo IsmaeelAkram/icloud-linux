@@ -257,6 +257,8 @@ Saving a file uploads it as a new version of the same iCloud file. iCloud keeps 
 
 If the file was changed on another device since the last check, both versions are kept: yours gets `.local-conflict-<time>` added to its name.
 
+If another device has used a name that you give to a file here, and that wasn't noticed yet, iCloud adds a number to the name of yours (`report 2.pdf`). The next check gives it that name here too, and adds the other file.
+
 ## Deleting Files And The Trash
 
 Deletes made through the mount (`rm`, Shift+Delete, or "Move to Trash" in a file manager) are sent to iCloud Drive's **Recently Deleted**, the same place deletes from a Mac or iCloud.com go. They can be recovered there for about 30 days. If a folder's name was used again before its delete was sent, for example by a folder you moved some of its contents to, you may find it there as `name (replaced <date>)`.

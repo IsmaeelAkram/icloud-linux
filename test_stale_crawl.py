@@ -127,6 +127,6 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
         self.begin_crawl()
         self.upload("/note.md", "new")
 
-        self.apply(meta("/note.md", "new", size=9, etag="etag-3"))
-
-        self.assertEqual(self.state.get_entry("/note.md")["remote_etag"], "etag-3")
+        for listed_at, etag in ((self.started, "etag-2"), (time.time() + 1, "etag-3")):
+            self.apply({**meta("/note.md", "new", size=9, etag="etag-3"), "listed_at": listed_at})
+            self.assertEqual(self.state.get_entry("/note.md")["remote_etag"], etag)
