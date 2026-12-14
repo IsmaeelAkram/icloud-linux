@@ -74,8 +74,10 @@ class FakeRemoteFolder:
         self.children.append(FakeRemoteFolder(self.child_path(name), self.calls, self.nodes))
 
     def upload(self, stream):
-        self.calls.append(("upload", self.path, stream.name, stream.read()))
-        self.children.append(remote_file(stream.name, "new-" + self.child_path(stream.name)))
+        body = stream.read()
+        self.calls.append(("upload", self.path, stream.name, body))
+        self.children.append(remote_file(stream.name, "new-" + self.child_path(stream.name), size=len(body)))
+        return len(body)
 
 
 class EngineTestCase(unittest.TestCase):
@@ -774,6 +776,7 @@ class RemoteFolderDeletionTests(EngineTestCase):
         nodes = {}
         self.api.drive.root = FakeRemoteFolder("/", calls, nodes, drivewsid=driver.ROOT_DRIVEWSID)
         self.engine._node_from_entry = lambda entry: nodes[entry["remote_drivewsid"]]
+        self.engine._upload = lambda parent, node, stream: parent.upload(stream)
 
         with self.assertLogs(self.logger, level="DEBUG") as logs:
             self.engine.sync_dirty_entries()

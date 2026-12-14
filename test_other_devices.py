@@ -3,7 +3,7 @@
 import os
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_concurrent_changes
 
@@ -78,6 +78,110 @@ class MovedIntoDeletedFolderTests(OtherDeviceTestCase):
         self.assertEqual(self.local(), {"/Dir": None, "/Dir/y": b"/Dir/y", "/keep": b"/keep"})
         self.assert_contents()
 
+    def test_unsent_changes_in_it_are_kept(self):
+        self.trash("/Old")
+        self.write("/Dir/y", b"mine")
+        self.move_into_it()
+        self.crawl()
+        self.assert_contents(b"mine")
+
+
+class ChangesInDeletedFolderTests(OtherDeviceTestCase):
+    """Something is sent to a folder that another device has deleted, or the folder above it, or is deleting."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/P/", "/P/sub/", "/P/sub/x", "/P/sub/y", "/Work/", "/Work/a", "/Work/d/", "/Work/d/e", "/f")
+        self.engine.request_remote_refresh = Mock()
+
+    def each_change(self):
+        for change, kept in (
+            (lambda: self.write("/P/sub/new", b"mine"), {"/P": None, "/P/sub": None, "/P/sub/new": b"mine"}),
+            (lambda: self.write("/P/sub/x", b"mine"), {"/P": None, "/P/sub": None, "/P/sub/x": b"mine"}),
+            (lambda: self.fs.mkdir("/P/sub/New", 0o755), {"/P": None, "/P/sub": None, "/P/sub/New": None}),
+            (lambda: self.rename("/f", "/P/sub/f"), {"/P": None, "/P/sub": None, "/P/sub/f": b"/f"}),
+            (lambda: self.rename("/Work", "/P/sub/W"), {
+                "/P": None, "/P/sub": None, "/P/sub/W": None, "/P/sub/W/a": b"/Work/a",
+                "/P/sub/W/d": None, "/P/sub/W/d/e": b"/Work/d/e",
+            }),
+            (lambda: self.rename("/P/sub/x", "/x"), {"/x": b"/P/sub/x"}),
+        ):
+            with self.subTest(kept=kept):
+                yield change
+                self.settle()
+                tree = self.cloud.tree()
+                for path in list(tree):
+                    if path.startswith(("/Work", "/f")) and path not in kept:
+                        del tree[path]
+                self.assertEqual(tree, kept)
+                for path in list(self.local()):
+                    if path.count("/") == 1:
+                        self.remove(path)
+                self.settle()
+                self.have("/P/", "/P/sub/", "/P/sub/x", "/P/sub/y", "/Work/", "/Work/a", "/Work/d/", "/Work/d/e", "/f")
+                self.engine.request_remote_refresh.reset_mock()
+
+    def test_deleted_before(self):
+        for change in self.each_change():
+            change()
+            self.delete_on_icloud("/P")
+            self.cloud.log.clear()
+            for _ in range(3):
+                self.engine.sync_dirty_entries()
+            self.assertEqual(self.cloud.log, [])
+            self.engine.request_remote_refresh.assert_called_once_with()
+
+    def test_deleted_meanwhile(self):
+        for change in self.each_change():
+            change()
+            send = self.engine._send_entries
+
+            def delete_first(entries):
+                self.delete_on_icloud("/P")
+                send(entries)
+
+            with patch.object(self.engine, "_send_entries", delete_first):
+                self.engine.sync_dirty_entries()
+
+    def test_found_by_another_check(self):
+        for look in (lambda: self.engine._refresh_folders(["/P"]), self.engine.initial_scan):
+            with self.subTest(look=look):
+                self.write("/P/sub/new", b"mine")
+                send = self.engine._send_entries
+                with patch.object(self.engine, "_send_entries", lambda entries: (send(entries), look())):
+                    with patch.object(self.cloud, "commit", self.delete_then_add):
+                        self.engine.sync_dirty_entries()
+                self.settle()
+                self.assertEqual(self.cloud.tree()["/P/sub/new"], b"mine")
+                self.remove("/P/sub/new")
+                self.settle()
+
+    def test_item_that_is_not_synced(self):
+        """A crash can leave one behind, or a failed save by an older version."""
+        for name, look in ("one", lambda: self.engine._refresh_folders(["/P/sub"])), ("two", self.crawl):
+            with self.subTest(name=name):
+                self.mirror.write_atomic_bytes("/P/sub/" + name, b"mine")
+                self.mirror.write_atomic_bytes("/P/sub/Folder %s/file" % name, b"mine too")
+                self.delete_on_icloud("/P/sub")
+                look()
+                self.settle()
+                self.assertEqual(
+                    {path: body for path, body in self.cloud.tree().items() if path.startswith("/P/")},
+                    {"/P/sub": None, "/P/sub/" + name: b"mine",
+                     "/P/sub/Folder " + name: None, "/P/sub/Folder %s/file" % name: b"mine too"},
+                )
+
+    def delete_then_add(self, *args, **kwargs):
+        self.delete_on_icloud("/P")
+        return type(self.cloud).commit(self.cloud, *args, **kwargs)
+
+    def test_sync_now(self):
+        self.write("/P/sub/new", b"mine")
+        self.delete_on_icloud("/P")
+        self.engine.listed_at.clear()  # That was long ago.
+        self.assertTrue(self.engine.run_manual_sync()["ok"])
+        self.assertEqual(self.cloud.tree()["/P/sub/new"], b"mine")
+
 
 class DeletedInConflictCopyTests(OtherDeviceTestCase):
     """A folder that was renamed here and on another device had something in it that was deleted here."""
@@ -141,6 +245,235 @@ class LazyWarmupTests(OtherDeviceTestCase):
         self.check()
         self.assertEqual([call.args for call in self.engine._schedule_download.call_args_list], [("/opened",)])
         self.assertEqual(self.read("/changed"), THEIRS)
+
+
+class DeletedFolderWithChangesTests(OtherDeviceTestCase):
+    """A file is renamed or changed on another device, moved out of its folder here, and the folder is deleted."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/A/y")
+
+    def each_case(self):
+        for delete in (self.remove, self.trash):
+            for used_again in (False, True):
+                with self.subTest(delete=delete, used_again=used_again):
+                    self.rename("/A/x", "/x")
+                    delete("/A")
+                    new = [b"new"] if used_again else []
+                    if used_again:
+                        self.assertEqual(self.fs.mkdir("/A", 0o755), 0)
+                        self.write("/A/new", b"new")
+                    yield new
+                    for path in list(self.local()):
+                        if self.mirror.exists(path):
+                            self.remove(path)
+                    self.mirror.remove_tree(self.TRASH + "/files/A")
+                    self.settle()
+                    self.have("/A/", "/A/x", "/A/y")
+
+    def test_renamed(self):
+        for new in self.each_case():
+            self.move_on_icloud("/A/x", "/A/x-final")
+            self.assert_contents(b"/A/x", *new)
+
+    def test_renamed_and_changed(self):
+        for new in self.each_case():
+            self.move_on_icloud("/A/x", "/A/x-final")
+            self.change_on_icloud("/A/x-final")
+            self.assert_contents(THEIRS, *new)
+
+    def test_renamed_and_changed_here_too(self):
+        for new in self.each_case():
+            self.move_on_icloud("/A/x", "/A/x-final")
+            self.change_on_icloud("/A/x-final")
+            self.write("/x", b"mine")
+            self.assert_contents(b"mine", *new)
+
+
+class DeletedFileTests(OtherDeviceTestCase):
+    """A file is deleted here when iCloud has another version than the one that was here."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/a")
+
+    def test_changed_on_another_device(self):
+        self.change_on_icloud("/a")
+        self.remove("/a")
+        self.assert_contents(THEIRS)
+
+    def test_renamed_on_another_device(self):
+        self.move_on_icloud("/a", "/b")
+        self.remove("/a")
+        self.assert_contents()
+
+    def test_uploaded_before(self):
+        """The upload worked, but the answer got lost."""
+        for theirs in ([], [THEIRS]):
+            with self.subTest(theirs=theirs):
+                self.write("/a", b"mine")
+                with patch.object(self.cloud, "commit", self.commit_without_answer):
+                    self.engine.sync_dirty_entries()
+                if theirs:
+                    self.change_on_icloud("/a")
+                self.remove("/a")
+                self.assert_contents(*theirs)
+                self.have("/a")
+
+    def commit_without_answer(self, command):
+        type(self.cloud).commit(self.cloud, command)
+        raise ConnectionError("timed out")
+
+
+class MovedFileTests(OtherDeviceTestCase):
+    """A file was saved here, and moved to another folder on another device, when the upload is sent."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/B/", "/B/C/", "/a", "/b")
+
+    def test_moved(self):
+        for old, new in ("/A/x", "/x"), ("/a", "/B/C/y"), ("/b", "/B/b"):
+            self.write(old, b"mine, " + old.encode())
+            self.move_on_icloud(old, new)
+        self.cloud.add("/b", THEIRS)
+        self.cloud.log.clear()
+        self.engine.sync_dirty_entries()
+        self.assertEqual(sorted(self.cloud.log), [("update", "/B/C/y"), ("update", "/B/b"), ("update", "/x")])
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.settle()
+        self.assertEqual(self.cloud.tree(), {
+            "/A": None, "/B": None, "/B/C": None, "/B/C/y": b"mine, /a", "/B/b": b"mine, /b",
+            "/b": THEIRS, "/x": b"mine, /A/x",
+        })
+
+    def test_changed_too(self):
+        self.write("/a", b"mine")
+        self.move_on_icloud("/a", "/B/a")
+        self.change_on_icloud("/B/a")
+        self.assert_contents(b"/A/x", b"/b", b"mine", THEIRS)
+
+    def test_moved_after_an_upload_whose_answer_got_lost(self):
+        self.write("/a", b"mine")
+        with patch.object(self.cloud, "commit", lambda command: (type(self.cloud).commit(self.cloud, command), 1 / 0)):
+            self.engine.sync_dirty_entries()
+        self.move_on_icloud("/a", "/B/a")
+        self.write("/a", b"mine again")
+        self.assert_contents(b"/A/x", b"/b", b"mine again")
+
+    def test_moved_to_a_folder_that_was_deleted(self):
+        self.write("/a", b"mine")
+        self.move_on_icloud("/a", "/B/C/a")
+        self.delete_on_icloud("/B")
+        self.assert_contents(b"/A/x", b"/b", b"mine")
+
+
+class BothChangedTests(OtherDeviceTestCase):
+    """A file changes here and on another device, and only two new versions need a conflict copy."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/a", "/b", "/D/")
+
+    def each_order(self):
+        """Yield a function that syncs: a check comes first, or the uploads."""
+        for first in (self.crawl, self.engine.sync_dirty_entries):
+            with self.subTest(first=first):
+                yield first
+                self.settle()
+                for path in self.local():
+                    if path != "/D" and self.mirror.exists(path):
+                        self.remove(path)
+                self.settle()
+                self.have("/a", "/b")
+
+    def assert_files(self, files):
+        self.settle()
+        self.assertEqual(self.cloud.tree(), {"/D": None, **files})
+
+    def test_renamed_or_touched_here_and_changed_there(self):
+        for sync in self.each_order():
+            self.rename("/a", "/D/c")
+            self.assertEqual(self.fs.utime("/b", (1, 1)), 0)
+            self.change_on_icloud("/a")
+            self.change_on_icloud("/b")
+            sync()
+            self.assert_files({"/D/c": THEIRS, "/b": THEIRS})
+
+    def test_touched_here_and_changed_and_moved_there(self):
+        for sync in self.each_order():
+            self.assertEqual(self.fs.utime("/a", (1, 1)), 0)
+            self.change_on_icloud("/a")
+            self.move_on_icloud("/a", "/D/a")
+            sync()
+            self.assert_files({"/D/a": THEIRS, "/b": b"/b"})
+
+    def test_changed_here_and_moved_there(self):
+        for sync in self.each_order():
+            self.write("/a", b"mine")
+            self.move_on_icloud("/a", "/D/a")
+            self.move_on_icloud("/b", "/a")
+            sync()
+            self.write(next(path for path, body in self.local().items() if body == b"mine"), b"again")
+            self.assert_files({"/D/a": b"again", "/a": b"/b"})
+
+    def test_moved_here_and_there(self):
+        for sync in self.each_order():
+            self.rename("/a", "/mine")
+            self.rename("/b", "/D/mine")
+            self.write("/D/mine", b"changed")
+            self.move_on_icloud("/a", "/D/theirs")
+            self.move_on_icloud("/b", "/theirs")
+            sync()
+            self.assert_contents(b"/a", b"changed")
+
+    def test_shared_on_icloud(self):
+        """That changes the etag too, but not the half of it for the contents."""
+        for sync in self.each_order():
+            for path in ("/a", "/b"):
+                self.cloud.items[self.cloud.find(path)]["structure"] += 1
+            self.write("/a", b"mine")
+            self.rename("/b", "/c")
+            sync()
+            self.assert_files({"/a": b"mine", "/c": b"/b"})
+
+    def test_new_contents_by_way_of_another_file(self):
+        """What is renamed over a file, or takes its place, or is restored, is another version of it."""
+        def rename_over():
+            self.write("/tmp", b"mine")
+            self.engine.sync_dirty_entries()
+            self.rename("/tmp", "/a")
+
+        def replace():
+            self.rename("/a", "/a~")
+            self.write("/a", b"mine")
+            self.remove("/a~")
+
+        def restore():
+            self.trash("/a")
+            self.mirror.write_atomic_bytes(self.TRASH + "/files/a", b"mine")
+            self.undo("/a")
+
+        def restore_changed():
+            self.write("/a", b"mine")
+            self.trash("/a")
+            self.undo("/a")
+
+        for change in (rename_over, replace, restore, restore_changed):
+            with self.subTest(change=change):
+                for sync in self.each_order():
+                    change()
+                    self.change_on_icloud("/a")
+                    sync()
+                    self.assert_contents(b"mine", THEIRS, b"/b")
+
+    def test_same_new_file_on_both(self):
+        for sync in self.each_order():
+            self.write("/new", b"the same")
+            self.cloud.add("/new", b"the same")
+            sync()
+            self.assert_files({"/a": b"/a", "/b": b"/b", "/new": b"the same"})
 
 
 if __name__ == "__main__":

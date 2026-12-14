@@ -747,14 +747,14 @@ class SyncEngineStartupTests(unittest.TestCase):
         )
         upload_state = {}
 
-        def capture_upload(stream):
+        def capture_upload(parent, node, stream):
             upload_state["class_name"] = stream.__class__.__name__
             upload_state["name"] = stream.name
             upload_state["prefix"] = stream.read(5)
 
         parent_node = Mock()
         parent_node.get_children.return_value = []
-        parent_node.upload.side_effect = capture_upload
+        self.engine._upload = capture_upload
         self.engine._ensure_remote_parent = Mock(return_value=parent_node)
         self.engine.ensure_local_file = Mock()
         self.engine._refresh_child_meta = Mock(
@@ -1640,6 +1640,10 @@ class LocalDesktopTrashTests(DesktopTestCase):
 class PendingMoveTests(DesktopTestCase):
     """Moves and renames made here that iCloud refuses, or that a check overtakes."""
 
+    def setUp(self):
+        super().setUp()
+        self.engine._request_folders = lambda nodes: {}  # No folder was deleted.
+
     def _listed(self, *entries, **changes):
         meta = {}
         for entry in entries:
@@ -1801,7 +1805,7 @@ class SavingFilesTests(DesktopTestCase):
     class Cloud:
         """iCloud's top level folder: files that are listed, added and updated."""
 
-        data = {"docwsid": "root"}
+        data = {"docwsid": "root", "zone": "z"}
 
         def __init__(self):
             self.files, self.added, self.during = {}, 0, lambda: None
@@ -1825,23 +1829,22 @@ class SavingFilesTests(DesktopTestCase):
             node.open.return_value = response
             return node
 
-        def upload(self, stream):
+        def upload(self, parent, node, stream):
             body = stream.read()
             self.during()
+            if node:
+                file = self.files[node.data["drivewsid"]]
+                file.update(body=body, version=file["version"] + "+")
+                return len(body)
             self.added += 1
             names = {file["name"] for file in self.files.values()}
             self.put("added-%d" % self.added, stream.name + (" 2" if stream.name in names else ""), body)
-
-        def update(self, parent, node, stream):
-            body = stream.read()
-            self.during()
-            file = self.files[node.data["drivewsid"]]
-            file.update(body=body, version=file["version"] + "+")
+            return len(body)
 
     def setUp(self):
         super().setUp()
         self.cloud = self.api.drive.root = self.Cloud()
-        self.engine._upload_new_version = Mock(side_effect=self.cloud.update)
+        self.engine._upload = Mock(side_effect=self.cloud.upload)
         self.engine._node_from_entry = Mock(side_effect=self._node_for)
         self._synced("/a.txt", b"old")
 
@@ -1940,12 +1943,12 @@ class SavingFilesTests(DesktopTestCase):
 
     def test_failed_upload_leaves_the_old_version_on_icloud(self):
         self._write("/a.txt", b"new")
-        self.engine._upload_new_version.side_effect = RuntimeError("500")
+        self.engine._upload.side_effect = RuntimeError("500")
         self.engine.sync_dirty_entries()
         self.assertEqual(self.cloud.files["remote-/a.txt"]["body"], b"old")
         self.assertTrue(self.state.get_entry("/a.txt")["dirty"])
 
-        self.engine._upload_new_version.side_effect = self.cloud.update
+        self.engine._upload.side_effect = self.cloud.upload
         self.engine.logger.error.reset_mock()
         self._assert_same_file_updated()
 
@@ -1953,7 +1956,7 @@ class SavingFilesTests(DesktopTestCase):
         self._write("/a.txt", b"new")
         self.cloud.files["remote-/a.txt"].update(body=b"new", version="v2")
         self._assert_same_file_updated()
-        self.engine._upload_new_version.assert_not_called()
+        self.engine._upload.assert_not_called()
 
     def test_version_from_another_device_is_kept_too(self):
         self._write("/a.txt", b"new")
@@ -1996,28 +1999,32 @@ class SavingFilesTests(DesktopTestCase):
         self.assertTrue(self.mirror.exists("/full/x"))
         self.assertEqual(self.mirror.read("/a.txt", 10, 0), b"old")
 
-    def test_request_that_updates_a_file(self):
-        del self.engine._upload_new_version
+    def test_requests_that_add_or_update_a_file(self):
+        del self.engine._upload
         drive = self.api.drive
         drive.params, drive._document_root = {"p": 1}, "https://docs"
         drive._get_token_from_cookie.return_value = {"token": "t"}
-        drive._get_upload_contentws_url.return_value = ("unused", "https://content")
+        drive._get_upload_contentws_url.return_value = ("new-doc", "https://content")
+        node = self.cloud.get_children()[0]
+        drive.get_node_data.return_value = node.data
         sent = {"fileChecksum": "c", "wrappingKey": "w", "referenceChecksum": "r", "size": 3, "receipt": "rc"}
         answer = {"status": {"status_code": 0}, "results": [{"status": {"status_code": 0}}]}
-        for code in (0, 5):
+        for code, target, expected in (
+            (0, node, ("modify_file", "doc-remote-/a.txt")), (0, None, ("add_file", "new-doc")), (5, node, None), (5, None, None),
+        ):
             answer["results"][0]["status"] = {"status_code": code, "error_message": "no"}
             drive.session.post.side_effect = [
                 Mock(json=Mock(return_value={"singleFile": sent})), Mock(json=Mock(return_value=answer)),
             ]
-            args = (self.cloud, self.cloud.get_children()[0], Mock())
+            args = (self.cloud, target, Mock())
             if code:
-                self.assertRaises(RuntimeError, self.engine._upload_new_version, *args)
-            else:
-                self.engine._upload_new_version(*args)
-        call = drive.session.post.call_args
-        self.assertEqual(call.args[0], "https://docs/ws/z/update/documents")
-        self.assertEqual(call.kwargs["json"]["command"], "modify_file")
-        self.assertEqual(call.kwargs["json"]["document_id"], "doc-remote-/a.txt")
+                self.assertRaisesRegex(RuntimeError, "no", self.engine._upload, *args)
+                continue
+            self.engine._upload(*args)
+            call = drive.session.post.call_args
+            self.assertEqual(call.args[0], "https://docs/ws/z/update/documents")
+            self.assertEqual((call.kwargs["json"]["command"], call.kwargs["json"]["document_id"]), expected)
+            self.assertEqual(call.kwargs["json"]["path"]["starting_document_id"], "root")
 
 
 class ICloudFSPathPolicyTests(unittest.TestCase):

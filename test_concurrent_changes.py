@@ -3,6 +3,7 @@
 import errno
 import os
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -233,34 +234,34 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
 
     def test_saved_here_and_changed_and_renamed_on_icloud_during_an_upload(self):
         self.write("/a", b"first")
-        update_file = self.cloud.update_file
+        upload = self.engine._upload
 
         def save_again(*args):
-            update_file(*args)
+            upload(*args)
             self.write("/a", b"second")
 
         def check():
             self.change_on_icloud("/a", name="c")
             self.check()
 
-        self.engine._upload_new_version = save_again
+        self.engine._upload = save_again
         self.meanwhile(self.state, "note_sent", check)
         self.engine.sync_dirty_entries()
         self.finish()
-        self.engine._upload_new_version = update_file
+        self.engine._upload = upload
         self.assert_contents(b"second", THEIRS)
 
     def test_renamed_and_created_again_during_an_upload(self):
         self.write("/a", b"first")
-        update_file = self.cloud.update_file
+        upload = self.engine._upload
 
         def replace(*args):
-            self.engine._upload_new_version = update_file
-            update_file(*args)
+            self.engine._upload = upload
+            upload(*args)
             self.rename("/a", "/a~")
             self.write("/a", b"second")
 
-        self.engine._upload_new_version = replace
+        self.engine._upload = replace
         self.engine.sync_dirty_entries()
         ids = [entry["remote_drivewsid"] for entry in self.state.list_entries() if entry["remote_drivewsid"]]
         self.assertEqual(ids, sorted(set(ids)), "two entries for one iCloud file")
@@ -281,7 +282,7 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
 
         self.cloud.rename_items = change_first
         self.engine.sync_dirty_entries()
-        self.assert_contents(b"/a", THEIRS)
+        self.assert_contents(THEIRS)
 
     def test_saved_while_icloud_s_version_is_compared(self):
         self.write("/a", b"mine, and longer..")
@@ -315,6 +316,63 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
         self.assert_everywhere(
             {"/a": b"/a", "/x": None, "/x/made": None, "/x/made/new": b"new too", "/x/new": b"new"}, passes=3
         )
+
+    def test_folder_used_again_while_a_check_from_before_its_delete_is_applied(self):
+        """The check had come to the folder itself when iCloud still had it."""
+        self.have("/x/", "/x/E/", "/x/E/f")
+        started_at = int(time.time())
+        snapshot = self.engine._crawl_remote_snapshot()
+        contents = {remote_id: meta for remote_id, meta in snapshot.items() if meta["path"].startswith("/x/")}
+        trash = self.cloud.move_items_to_trash
+
+        def undone_meanwhile(*args):
+            self.undo("/x")
+            return trash(*args)
+
+        def used_again_after():
+            self.engine.sync_dirty_entries()
+            self.assertEqual(self.fs.mkdir("/x", 0o755), 0)
+
+        for use_again in (used_again_after, self.engine.sync_dirty_entries):
+            with self.subTest(use_again=use_again):
+                self.trash("/x")
+                use_again()
+                self.engine._apply_remote_snapshot(contents, started_at, {"complete": False})
+                self.assertFalse(
+                    [entry for entry in self.state._fetch_subtree("/x")
+                     if entry["path"] != "/x" and entry["remote_drivewsid"]]
+                )
+                self.settle()
+                self.mirror.remove_tree(self.TRASH + "/files/x")
+                self.have("/x/E/", "/x/E/f")
+                contents = {
+                    remote_id: meta for remote_id, meta in self.engine._crawl_remote_snapshot().items()
+                    if meta["path"].startswith("/x/")
+                }
+                self.cloud.move_items_to_trash = undone_meanwhile
+
+
+class ChangedOnICloudDuringAnUploadTests(ConcurrencyTestCase):
+    """Sending the contents of a big file takes minutes, and iCloud gives them to the file only after that."""
+
+    def upload_while(self, action):
+        self.have("/a")
+        self.write("/a", b"mine")
+        with patch.object(self.cloud, "_get_upload_contentws_url", lambda *args: (action(), "https://content")):
+            self.engine.sync_dirty_entries()
+
+    def test_changed(self):
+        self.upload_while(lambda: self.change_on_icloud("/a"))
+        self.assert_contents(b"mine", THEIRS)
+
+    def test_deleted(self):
+        self.upload_while(lambda: self.delete_on_icloud("/a"))
+        self.assert_contents(b"mine")
+
+    def test_renamed(self):
+        self.upload_while(lambda: self.cloud.items[self.cloud.find("/a")].update(name="b", structure=5))
+        self.settle()
+        self.assertEqual(self.cloud.tree(), {"/b": b"mine"})
 
 
 class NotListedTests(ConcurrencyTestCase):
@@ -596,10 +654,8 @@ class NameInUseTests(ConcurrencyTestCase):
             self.delete_on_icloud("/d")
             self.rename_on_icloud(a="b", b="c", c="d")
             check()
-            self.assert_contents(b"/a", b"/b", b"/c", b"mine")
-            self.assertEqual({path: self.cloud.tree()[path] for path in ("/b", "/c", "/d")}, {
-                "/b": b"/a", "/c": b"/b", "/d": b"/c",
-            })
+            self.settle()
+            self.assertEqual(self.cloud.tree(), {"/b": b"/a", "/c": b"mine", "/d": b"/c"})
 
     def test_swapped_files(self):
         for check in self.each_check():

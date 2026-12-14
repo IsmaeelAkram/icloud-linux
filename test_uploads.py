@@ -31,8 +31,8 @@ class UploadTestCase(test_concurrent_changes.ConcurrencyTestCase):
 
             return wrapped
 
-        places = [(self.engine, "_upload_new_version")]
-        places += [(self.cloud, name) for name in ("send_file", "create_folders", "rename_items", "move_nodes_to_node")]
+        places = [(self.engine, "_upload")]
+        places += [(self.cloud, name) for name in ("create_folders", "rename_items", "move_nodes_to_node")]
         with contextlib.ExitStack() as patches:
             for owner, name in places:
                 patches.enter_context(patch.object(owner, name, act_after(getattr(owner, name))))
@@ -327,19 +327,32 @@ class TakenNameTests(UploadTestCase):
         self.assert_everywhere({"/b": b"edited", "/b 2": b"/a"})
         self.assertNotIn(("rename", "/b"), self.cloud.log)
 
+    def test_new_file_that_grows_before_its_contents_are_sent(self):
+        self.write("/a", b"one")
+        upload = self.engine._upload
+
+        def add_first(*args):
+            self.assertEqual(self.fs.write("/a", b", two", 3), 5)
+            self.fs.release("/a", os.O_WRONLY)
+            return upload(*args)
+
+        with patch.object(self.engine, "_upload", add_first):
+            self.engine.sync_dirty_entries()
+        self.engine.logger.error.assert_not_called()
+        self.assert_everywhere({"/a": b"one, two"})
+
     def test_new_file_whose_name_is_taken_during_the_upload(self):
         for body in (THEIRS, b"mine, two"):
             with self.subTest(same_size=len(body) == len(b"mine, two")):
                 self.write("/a.txt", b"mine, one")
-                send_file = self.cloud.send_file
+                upload = self.engine._upload
 
-                def take_name(*args, **kwargs):
-                    self.cloud.send_file = send_file
+                def take_name(*args):
                     self.cloud.add("/a.txt", body)
-                    return send_file(*args, **kwargs)
+                    return upload(*args)
 
-                self.cloud.send_file = take_name
-                self.engine.sync_dirty_entries()
+                with patch.object(self.engine, "_upload", take_name):
+                    self.engine.sync_dirty_entries()
                 self.write("/a.txt", b"edited")
                 self.engine.sync_dirty_entries()
                 self.assertEqual(self.cloud.tree(), {"/a 2.txt": b"edited", "/a.txt": body})
@@ -497,7 +510,7 @@ class LostAnswerTests(UploadTestCase):
         self.have("/a", "/b")
         for path in ("/a", "/b"):
             self.write(path, b"mine")
-        with patch.object(self.engine, "_upload_new_version", Mock(side_effect=ConnectionError("offline"))):
+        with patch.object(self.engine, "_upload", Mock(side_effect=ConnectionError("offline"))):
             self.engine.sync_dirty_entries()
         self.rename("/b", "/c")
         self.change_on_icloud("/a")
@@ -520,15 +533,49 @@ class UpgradeTests(unittest.TestCase):
             SyncState(path).conn.close()
             conn = sqlite3.connect(path)
             conn.execute("ALTER TABLE entries DROP COLUMN sent_sha256")
-            conn.execute("INSERT INTO entries (path, type, parent_path, dirty) VALUES ('/a', 'file', '/', 1)")
+            conn.execute(
+                "INSERT INTO entries (path, type, parent_path, dirty, local_sha256) VALUES"
+                " ('/a', 'file', '/', 1, 'of what was changed here'), ('/b', 'file', '/', 0, 'of what iCloud has')"
+            )
             conn.commit()
             conn.close()
             for _ in range(2):
                 state = SyncState(path)
                 self.assertIsNone(state.get_entry("/a")["sent_sha256"])
+                self.assertIsNone(state.get_entry("/a")["local_sha256"])
+                self.assertEqual(state.get_entry("/b")["local_sha256"], "of what iCloud has")
                 state.upsert_entry(state.get_entry("/a"))
                 self.assertEqual([entry["path"] for entry in state.list_dirty_entries()], ["/a"])
                 state.conn.close()
+
+
+class RefusedUploadTests(UploadTestCase):
+    """iCloud takes the contents of a file, but doesn't add it, for example as the storage is full."""
+
+    def test_reason_is_reported(self):
+        self.have("/a")
+        self.write("/a", b"changed")
+        self.write("/new", b"new")
+        self.cloud.refuse = {("update", "/a"), ("upload", "/new")}
+        self.engine.sync_dirty_entries()
+        errors = [str(call.args) for call in self.engine.logger.error.call_args_list]
+        self.assertEqual(len([error for error in errors if "refused its contents (full)" in error]), 2, errors)
+        self.cloud.refuse = set()
+        self.assert_everywhere({"/a": b"changed", "/new": b"new"})
+
+    def test_file_of_another_device_is_not_taken_for_it(self):
+        self.write("/new", b"new")
+        upload = self.engine._upload
+
+        def add_theirs(*args):
+            self.cloud.add("/new", THEIRS)
+            return upload(*args)
+
+        self.cloud.refuse = {("upload", "/new")}
+        with patch.object(self.engine, "_upload", add_theirs):
+            self.engine.sync_dirty_entries()
+        self.cloud.refuse = set()
+        self.assert_contents(b"new", THEIRS)
 
 
 if __name__ == "__main__":

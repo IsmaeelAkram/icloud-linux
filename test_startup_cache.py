@@ -18,7 +18,6 @@ class StartupTestCase(test_placeholders.PlaceholderTestCase):
             sync_paths=self.engine.sync_paths, exclude_paths=self.engine.exclude_paths,
         )
         self.engine._schedule_download = Mock()
-        self.engine._upload_new_version = self.cloud.update_file
         self.engine._reconcile_persistent_cache()
 
 

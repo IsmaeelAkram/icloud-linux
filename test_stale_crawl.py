@@ -35,6 +35,8 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
         )
 
     def upload(self, path, new_id, size=7):
+        self.engine._moved_elsewhere = Mock(return_value=(None, None))  # It was deleted.
+        self.engine._upload = Mock()
         self.engine._refresh_child_meta = Mock(return_value=meta(path, new_id, size=size, etag="etag-2"))
         self.engine._sync_file(self.state.get_entry(path))
 

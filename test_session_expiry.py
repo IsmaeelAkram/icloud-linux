@@ -355,7 +355,7 @@ class UploadSessionTests(SessionTestCase):
         self.add_entry("/docs/a.txt", dirty=True, remote_drivewsid=None)
         parent = Mock()
         parent.get_children.return_value = []
-        parent.upload.side_effect = session_expired_error()
+        self.engine._upload = Mock(side_effect=session_expired_error())
         self.engine._ensure_remote_parent = Mock(return_value=parent)
         self.engine.ensure_local_file = Mock()
 
@@ -393,12 +393,12 @@ class UploadSessionTests(SessionTestCase):
             self.add_entry(f"/{name}.txt", dirty=True, remote_drivewsid=None)
         parent = Mock()
         parent.get_children.return_value = []
-        parent.upload.side_effect = session_expired_error()
+        self.engine._upload = Mock(side_effect=session_expired_error())
         self.engine._ensure_remote_parent = Mock(return_value=parent)
 
         self.engine.sync_dirty_entries()
 
-        parent.upload.assert_called_once()
+        self.engine._upload.assert_called_once()
         self.logger.error.assert_called_once()
         self.assertEqual(len(self.state.list_dirty_entries()), 3)
 
@@ -409,6 +409,7 @@ class UploadSessionTests(SessionTestCase):
         self.add_entry("/docs/a.txt", dirty=True, remote_drivewsid=None)
         self.engine._ensure_remote_parent = Mock(return_value=Mock(get_children=Mock(return_value=[])))
         self.engine._refresh_child_meta = Mock(return_value={"remote_drivewsid": "file-1"})
+        self.engine._upload = Mock()
 
         self.engine._sync_file(self.state.get_entry("/docs/a.txt"))
 
