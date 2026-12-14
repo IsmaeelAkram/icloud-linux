@@ -1317,6 +1317,12 @@ class LocalMirror:
     def file_sha256(self, path):
         return sha256_file(self.local_path(path))
 
+    def has_only_zeros(self, path):
+        """Return True for a file like a placeholder: not empty, but without anything in it."""
+        with open(self.local_path(path), "rb") as handle:
+            chunks = iter(lambda: handle.read(IO_CHUNK_SIZE), b"")
+            return os.fstat(handle.fileno()).st_size > 0 and not any(chunk.strip(b"\0") for chunk in chunks)
+
 
 class RemoteCrawlError(RuntimeError):
     """The crawl could not read the remote root, so nothing from it may be applied."""
@@ -1462,6 +1468,10 @@ class ICloudSyncEngine:
         # {drivewsid: contents version} of files whose complete download is
         # empty, whatever size iCloud reports.
         self.empty_downloads = {}
+        # Ids of folders that the last complete crawl did not find, although iCloud still had them.
+        self.folders_not_found = set()
+        # {drivewsid: (path, etag)} of items that could not be applied here.
+        self.not_applied = {}
         self.retired_lock = threading.Lock()
         # Held while listings are applied, so a crawl and a folder refresh
         # never interleave. Taken before state.lock, and never held during a
@@ -1660,11 +1670,54 @@ class ICloudSyncEngine:
             self.logger.warning("Could not look for items that are not being synced: %s", exc)
         if found:
             self.logger.warning(
-                "%s items in the iCloud folder are not being synced (copy them to a new name to upload them): %s",
+                "%s items in the iCloud folder are not being synced (rename or copy them to upload them): %s",
                 len(found),
                 ", ".join(found[:20]),
             )
         return found
+
+    def track_untracked(self, path, with_contents=True):
+        """Track what the mirror has at *path* as something new, and return its entry.
+
+        A crash, or a save that older versions failed to finish, can leave
+        something there without one. If that is only a placeholder, it stays
+        untracked. The caller holds state.lock.
+        """
+        found = [path]
+        while found:
+            current = found.pop()
+            if self.state.get_entry(current) or not self.mirror.exists(current):
+                continue
+            stats = self.mirror.stat_local(current)
+            is_folder = self.mirror.is_dir(current)
+            if not is_folder and self.mirror.has_only_zeros(current):
+                continue
+            self.state.upsert_entry(
+                {
+                    "path": current,
+                    "type": "folder" if is_folder else "file",
+                    "parent_path": os.path.dirname(current),
+                    "size": 0 if is_folder else stats.st_size,
+                    "mtime": int(stats.st_mtime),
+                    "hydrated": True,
+                    "dirty": True,
+                    "synced_path": None,
+                }
+            )
+            if is_folder and with_contents:
+                found += [current + "/" + name for name in self.mirror.listdir(current)]
+        return self.state.get_entry(path)
+
+    def _track_in_the_way(self, meta):
+        """Track what the mirror has at the path of *meta*, a new item on iCloud, so that it isn't lost."""
+        path = meta["path"]
+        if not self.mirror.exists(path):
+            return None
+        if meta["type"] == "file" and int(self.mirror.stat_local(path).st_mtime) == meta["mtime"]:
+            return None  # That is a placeholder or a download of this very file.
+        if self.mirror.is_dir(path) and self._is_directory_type(meta["type"]):
+            return None
+        return self.track_untracked(path)
 
     def _reconcile_persistent_cache(self):
         self._forget_desktop_trash_entries()
@@ -1691,24 +1744,8 @@ class ICloudSyncEngine:
                 continue
 
             if exists:
-                stats = self.mirror.stat_local(path)
-                checksum = entry.get("local_sha256")
-                if entry["type"] == "file" and entry["hydrated"]:
-                    # Only recompute the SHA256 if size or mtime changed since
-                    # the last recorded sync — reading every file on startup is
-                    # the cause of the 4-minute / 11 GB memory blowup at boot.
-                    size_changed = stats.st_size != int(entry.get("size") or 0)
-                    mtime_changed = int(stats.st_mtime) != int(entry.get("mtime") or 0)
-                    if size_changed or mtime_changed or not checksum:
-                        checksum = self.mirror.file_sha256(path)
-                self.state.upsert_entry(
-                    {
-                        **entry,
-                        "size": stats.st_size,
-                        "mtime": int(stats.st_mtime),
-                        "local_sha256": checksum,
-                    }
-                )
+                if entry["hydrated"]:
+                    self._check_downloaded_file(entry)
                 continue
 
             missing_files += 1
@@ -1722,6 +1759,30 @@ class ICloudSyncEngine:
             missing_files,
         )
         self._report_untracked({entry["path"] for entry in entries})
+
+    def _check_downloaded_file(self, entry):
+        """Find out at the start whether a file was changed while nobody recorded that."""
+        path = entry["path"]
+        stats = self.mirror.stat_local(path)
+        found = {"size": stats.st_size, "mtime": int(stats.st_mtime)}
+        changed = any(entry[key] != value for key, value in found.items())
+        known = entry["local_sha256"]
+        if entry["dirty"]:
+            if changed:
+                found["local_sha256"] = None  # The upload computes it.
+        elif changed or not known:
+            # Only then, as reading every file would take minutes.
+            found["local_sha256"] = self.mirror.file_sha256(path)
+            if known and known != found["local_sha256"] and entry["remote_drivewsid"] and self._path_allowed(path):
+                # A change that was cut short, for example by a crash, or a
+                # damaged file: keep it, but not in place of what iCloud has.
+                with self.state.lock:
+                    self._resolve_conflict(entry)
+                    self._materialize_remote_entry(entry)
+                return
+        # Each write is its own disk transaction, and nearly all files are unchanged.
+        if any(entry[key] != value for key, value in found.items()):
+            self.state.upsert_entry({**entry, **found})
 
     def _is_directory_type(self, node_type):
         return (node_type or "").lower() in DIRECTORY_NODE_TYPES
@@ -1749,9 +1810,47 @@ class ICloudSyncEngine:
                     return
                 if not entry["remote_drivewsid"]:
                     raise RuntimeError("neither iCloud nor this computer has its contents")
-                self._download(entry)
+                try:
+                    self._download(entry)
+                except Exception as exc:
+                    if classify_icloud_error(exc) != "other" or not self._find_replacement(entry):
+                        raise
             if self._needs_download(self.state.get_entry(path)):
                 raise RuntimeError("it keeps changing on iCloud while it is downloaded")
+
+    def _find_replacement(self, entry):
+        """Point the undownloaded file *entry* at the item that has taken its place on iCloud; return False if none has.
+
+        Many apps on other devices save a file as a new one that replaces the
+        old, which then can't be downloaded any more.
+        """
+        path, synced_path = entry["path"], entry["synced_path"]
+        if not synced_path or not self.state.is_in_place(path, synced_path):
+            return False  # Not sent yet: iCloud may have another file with this name.
+        listed_at = time.time()
+        try:
+            meta = self._refresh_child_meta(os.path.dirname(path), os.path.basename(path))
+        except Exception as exc:
+            self.logger.debug("Could not look for a new version of %s: %s", path, exc)
+            return False
+        if meta["type"] != "file" or meta["remote_drivewsid"] == entry["remote_drivewsid"]:
+            return False
+        with self.state.lock:
+            current = self.state.get_entry(path)
+            if (
+                not current
+                or not is_placeholder(current)
+                or current["remote_drivewsid"] != entry["remote_drivewsid"]
+                or current["synced_path"] != synced_path
+            ):
+                return True  # It was changed here or by a check meanwhile, so look at it again.
+            if self.state.get_entry_by_remote_id(meta["remote_drivewsid"]):
+                return False  # Another file here was renamed to this name: the next listing moves it.
+            self._log_sync("hydrate-replaced", path=path, new_drivewsid=meta["remote_drivewsid"])
+            self._retire_remote_id(entry["remote_drivewsid"], listed_at)
+            self._note_listed(meta["remote_drivewsid"], listed_at)
+            self._refresh_moved_placeholder(current, {**meta, "path": synced_path})
+        return True
 
     def _download(self, entry):
         """Download the file *entry*, and keep that unless it was deleted, replaced or changed meanwhile."""
@@ -1945,7 +2044,8 @@ class ICloudSyncEngine:
         Raises RemoteCrawlError if the root cannot be read or listed, and
         CrawlAborted if the engine stops during the crawl.
         """
-        crawl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
+        # Used for one folder at a time, but a listing that hangs keeps its worker.
+        crawl_executor = ThreadPoolExecutor(max_workers=32, thread_name_prefix="icloud-crawl")
         batch_executor = ThreadPoolExecutor(
             max_workers=self.CRAWL_PARALLEL_REQUESTS, thread_name_prefix="icloud-crawl-batch"
         )
@@ -2352,11 +2452,19 @@ class ICloudSyncEngine:
 
         Returns what changed: counts of entries added, changed, removed and
         detached (kept without their remote identity) and conflicts, plus
-        "samples", the names of up to three of them.
+        "samples", the names of up to three of them. "failed" counts the items
+        that could not be applied, which are noted in *crawl* too.
         """
         with self.apply_lock:
             applied = self._apply_listed(snapshot, crawl_started_at)
-            self._apply_crawl_deletions(set(snapshot), applied, crawl_started_at, crawl)
+        complete = crawl is None or crawl.get("complete", True)
+        # This sends requests, so not while holding the lock. The deletions
+        # below look at each entry again.
+        moved = self._folders_moved_meanwhile(snapshot) if complete else ()
+        with self.apply_lock:
+            self._apply_crawl_deletions(set(snapshot), applied, crawl_started_at, crawl, moved)
+        if crawl is not None and applied["failed"]:
+            crawl["items_failed"] = applied["failed"]
         if crawl_started_at is not None:
             self._forget_old_listings(crawl_started_at)
         return applied
@@ -2369,19 +2477,50 @@ class ICloudSyncEngine:
 
     def _apply_listed(self, snapshot, crawl_started_at):
         """Add and update the entries in *snapshot*. The caller holds apply_lock."""
-        applied = {"added": 0, "changed": 0, "removed": 0, "detached": 0, "conflicts": 0, "samples": []}
+        applied = {
+            "added": 0, "changed": 0, "removed": 0, "detached": 0, "conflicts": 0, "failed": 0, "samples": [],
+        }
 
         skipped_dirs = set()
         for meta in snapshot.values():
-            if self._is_unchanged_file(meta):
-                # Nearly all are, and programs shouldn't have to wait for those.
-                if meta.get("listed_at"):
-                    self._note_listed(meta["remote_drivewsid"], meta["listed_at"])
-                continue
-            # Programs change files between two items, but not during one.
-            with self.state.lock:
-                self._apply_item(meta, snapshot, skipped_dirs, crawl_started_at, applied)
+            try:
+                if self._is_unchanged_file(meta):
+                    # Nearly all are, and programs shouldn't have to wait for those.
+                    if meta.get("listed_at"):
+                        self._note_listed(meta["remote_drivewsid"], meta["listed_at"])
+                    continue
+                # Programs change files between two items, but not during one.
+                with self.state.lock:
+                    self._apply_item(meta, snapshot, skipped_dirs, crawl_started_at, applied)
+            except Exception as exc:
+                if self._affects_every_item(exc):
+                    raise
+                # Such as a name that is too long for the disk here. Being in
+                # the snapshot, it isn't taken for deleted.
+                applied["failed"] += 1
+                if self._is_directory_type(meta["type"]):
+                    skipped_dirs.add(meta["path"])
+                self._note_not_applied(meta, exc)
         return applied
+
+    @staticmethod
+    def _affects_every_item(exc):
+        """Say whether an error from changing one item here would come up for the others too."""
+        if isinstance(exc, OSError):
+            return exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO, errno.EMFILE, errno.ENFILE)
+        return isinstance(exc, sqlite3.Error) and not isinstance(exc, sqlite3.IntegrityError)
+
+    def _note_not_applied(self, meta, exc):
+        """Log that an item can't be brought up to date here, as a warning only once for each version of it."""
+        version = (meta["path"], meta["remote_etag"])
+        known = self.not_applied.get(meta["remote_drivewsid"]) == version
+        self.not_applied[meta["remote_drivewsid"]] = version
+        self.logger.log(
+            logging.DEBUG if known else logging.WARNING,
+            "Could not bring %s up to date with iCloud: %s",
+            meta["path"],
+            short_error(exc),
+        )
 
     def _is_unchanged_file(self, meta):
         entry = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
@@ -2445,6 +2584,8 @@ class ICloudSyncEngine:
 
         if existing is None or existing["path"] != meta["path"]:
             occupant = self.state.get_entry(meta["path"])
+            if occupant is None:
+                occupant = self._track_in_the_way(meta)
             if occupant and occupant["tombstone"]:
                 self.state.set_aside_deletes(meta["path"])
             elif occupant:
@@ -2500,8 +2641,43 @@ class ICloudSyncEngine:
                     self.mirror.rename_path(newpath, oldpath)
                 raise
 
-    def _apply_crawl_deletions(self, remote_ids, applied, crawl_started_at, crawl):
-        """Remove what a complete crawl did not find. The caller holds apply_lock."""
+    def _crawl_looks_for(self, entry):
+        """Say whether a crawl lists the folder that iCloud has *entry* in."""
+        return self._crawl_wants(os.path.dirname(entry["synced_path"] or entry["path"]))
+
+    def _folders_moved_meanwhile(self, remote_ids):
+        """Return where the folders were that a complete crawl did not find, but that iCloud still has.
+
+        One that is moved during a crawl can be in neither folder's listing.
+        The next crawl finds it. If that doesn't either, it was moved to where
+        crawls don't look (see _crawl_wants()), and counts as gone.
+        """
+        missing = {
+            entry["synced_path"] or entry["path"]: entry
+            for entry in self.state.list_entries()
+            if self._is_directory_type(entry["type"])
+            and entry["remote_drivewsid"]
+            and entry["remote_drivewsid"] not in remote_ids
+            and not is_desktop_trash_path(entry["path"])
+            and self._crawl_looks_for(entry)
+        }
+        # What is in a missing folder went with that.
+        unsure = [entry for path, entry in missing.items() if os.path.dirname(path) not in missing]
+        moved = {}
+        for start in range(0, len(unsure), self.FOLDERS_PER_REQUEST):
+            if self.stop_event.is_set():
+                raise CrawlAborted("stopping")
+            nodes = [self._node_from_entry(entry) for entry in unsure[start:start + self.FOLDERS_PER_REQUEST]]
+            answers = self._request_folders(nodes)
+            for entry in unsure[start:start + self.FOLDERS_PER_REQUEST]:
+                remote_id = entry["remote_drivewsid"]
+                if not self._answer_says_gone(answers.get(remote_id, {})):
+                    moved[remote_id] = entry["synced_path"] or entry["path"]
+        seen_before, self.folders_not_found = self.folders_not_found, set(moved)
+        return [path for remote_id, path in moved.items() if remote_id not in seen_before]
+
+    def _apply_crawl_deletions(self, remote_ids, applied, crawl_started_at, crawl, moved=()):
+        """Remove what a complete crawl did not find, except in the folders *moved*. The caller holds apply_lock."""
         if crawl is not None and not crawl.get("complete", True):
             # Anything under a folder that could not be listed is missing from
             # the snapshot but may still exist remotely. Only a complete crawl
@@ -2523,7 +2699,10 @@ class ICloudSyncEngine:
                 entry = self.state.get_entry_by_remote_id(remote_id)
                 if entry is None or is_desktop_trash_path(entry["path"]):
                     continue
-                if self._is_syncing(entry["path"]):
+                if self._is_syncing(entry["path"]) or not self._crawl_looks_for(entry):
+                    continue
+                place = (entry["synced_path"] or entry["path"]) + "/"
+                if any(place.startswith(folder + "/") for folder in moved):
                     continue
                 synced_at = entry.get("last_synced_at")
                 if (
@@ -2579,22 +2758,28 @@ class ICloudSyncEngine:
             drivewsid=meta.get("remote_drivewsid"),
             size=meta.get("size"),
         )
-        if self._is_directory_type(meta["type"]):
+        is_folder = self._is_directory_type(meta["type"])
+        if is_folder:
             self.mirror.ensure_dir(local_path)
-            hydrated = True
-        else:
-            self.mirror.materialize_placeholder(local_path, meta["size"], meta["mtime"])
-            hydrated = meta["size"] == 0
+        hydrated = is_folder or meta["size"] == 0
         self.state.upsert_entry(
             {
                 **meta,
                 "hydrated": hydrated,
                 "dirty": False,
                 "tombstone": False,
+                "local_sha256": None,
                 "synced_path": local_path,
             }
         )
-        if meta["type"] == "file" and not hydrated:
+        if not is_folder:
+            # After that is recorded, or a crash in between would leave zeros that count as contents.
+            try:
+                self.mirror.materialize_placeholder(local_path, meta["size"], meta["mtime"])
+            except Exception:
+                self.state.remove_entry(local_path)
+                raise
+        if not hydrated:
             self._schedule_download(local_path)
 
     def _remote_file_changed(self, entry, meta):
@@ -2977,6 +3162,7 @@ class ICloudSyncEngine:
                 reason=reason,
                 complete=crawl.get("complete"),
                 folders_failed=crawl.get("folders_failed"),
+                items_failed=crawl.get("items_failed"),
             )
             self.refresh_interval_factor = 1
             # An incomplete crawl applied what it found but skipped deletions.
@@ -3250,17 +3436,22 @@ class ICloudSyncEngine:
         answers = self._request_folders(list(nodes.values()))
         self._note_api_ok(started)
         listed = self._folder_children(answers)
-        unlisted, parents = [], set()
+        unlisted, parents, gone, applied = [], set(), [], []
         for path, node in nodes.items():
             remote_id = node.data["drivewsid"]
             if path != "/" and self._answer_says_gone(answers.get(remote_id, {})):
                 if answers[remote_id].get("parentId") == TRASH_PARENT_ID:
-                    self._remove_gone_folder(path, remote_id, listed_at)
+                    gone.append((path, remote_id))
                 else:
                     # An unknown id: believe it only if the parent doesn't list the folder either.
                     parents.add(os.path.dirname(path) or "/")
             elif remote_id in listed:
-                unlisted += self._apply_folder_listing(path, remote_id, listed[remote_id], listed_at)
+                applied.append(self._apply_folder_listing(path, remote_id, listed[remote_id], listed_at))
+        # Only now, as what left one of them may have been moved to another.
+        for path, remote_id in gone:
+            self._remove_gone_folder(path, remote_id, listed_at)
+        for listing in applied:
+            unlisted += self._remove_unlisted(*listing, listed_at)
         for start in range(0, len(unlisted), self.FOLDERS_PER_REQUEST):
             if self.stop_event.is_set():
                 return
@@ -3304,14 +3495,11 @@ class ICloudSyncEngine:
         self._log_sync("folder-refreshed", path=path, removed=1, samples=[os.path.basename(path)])
 
     def _apply_folder_listing(self, path, remote_id, children, listed_at):
-        """Apply one folder's listing; return the paths of folders that it no longer has."""
-        unlisted = []
+        """Add and update what is in one folder's listing; return the arguments for _remove_unlisted()."""
+        snapshot, applied = {}, None
         with self.apply_lock:
-            # It may have been moved, renamed or deleted during the request.
-            current = self._synced_folder(path)
-            if path != "/" and (current is None or current["remote_drivewsid"] != remote_id):
-                return unlisted
-            snapshot = {}
+            if not self._is_still_at(path, remote_id):
+                return path, remote_id, snapshot, applied
             for child in children:
                 child_path = path.rstrip("/") + "/" + child.name
                 if not is_desktop_trash_path(child_path):
@@ -3319,6 +3507,19 @@ class ICloudSyncEngine:
                     meta["listed_at"] = listed_at
                     snapshot[meta["remote_drivewsid"]] = meta
             applied = self._apply_listed(snapshot, int(listed_at))
+        return path, remote_id, snapshot, applied
+
+    def _is_still_at(self, path, remote_id):
+        """Say whether a folder has not been moved, renamed or deleted since it was listed."""
+        current = self._synced_folder(path)
+        return path == "/" or (current is not None and current["remote_drivewsid"] == remote_id)
+
+    def _remove_unlisted(self, path, remote_id, snapshot, applied, listed_at):
+        """Remove the files that a folder's listing no longer has; return the paths of such folders."""
+        unlisted = []
+        with self.apply_lock:
+            if applied is None or not self._is_still_at(path, remote_id):
+                return unlisted
             for entry in self.state.list_children(path):
                 if entry["remote_drivewsid"] in snapshot or is_desktop_trash_path(entry["path"]):
                     continue
@@ -4066,7 +4267,8 @@ class ICloudSyncEngine:
         parent_path = os.path.dirname(path) or "/"
         if parent_path == "/":
             return self.drive.root
-        parent_entry = self.state.get_entry(parent_path)
+        with self.state.lock:
+            parent_entry = self.state.get_entry(parent_path) or self.track_untracked(parent_path, with_contents=False)
         if not parent_entry:
             return None
         if parent_entry["dirty"]:
@@ -4163,7 +4365,8 @@ class ICloudSyncEngine:
 
     def _conflict_path(self, path):
         dirname = os.path.dirname(path) or "/"
-        basename = os.path.basename(path)
+        # With what is added to it, the name must still fit in 255 bytes.
+        basename = os.fsencode(os.path.basename(path))[:200].decode("utf-8", "ignore")
         stamp = datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S")
         base = path = dirname.rstrip("/") + "/" + f"{basename}.local-conflict-{stamp}"
         number = 1
@@ -4254,7 +4457,8 @@ class ICloudFS(Fuse):
             return -errno.EACCES
         if not self._mutation_allowed("unlink", oldpath):
             return -errno.EACCES
-        entry = self.state.get_entry(oldpath)
+        with self.state.lock:
+            entry = self.state.get_entry(oldpath) or self.sync_engine.track_untracked(oldpath)
         if not entry:
             return -errno.ENOENT
 
@@ -4484,6 +4688,10 @@ class ICloudFS(Fuse):
             }
         )
         self.state.queue_op("mkdir" if entry_type == "folder" else "create", path)
+
+    def _is_untracked_file(self, path):
+        """Say whether a file is here that isn't being synced (see track_untracked()). The caller holds state.lock."""
+        return not self.state.get_entry(path) and os.path.isfile(self.mirror.local_path(path))
 
     def _mutation_allowed(self, operation, *paths):
         if self.sync_engine is None:
@@ -4824,7 +5032,9 @@ class ICloudFS(Fuse):
         if not self.state.get_entry(path):
             if flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC):
                 return self.create(path, 0o644, flags)
-            return -errno.ENOENT
+            with self.state.lock:
+                readable = self._is_untracked_file(path) and not self.mirror.has_only_zeros(path)
+                return 0 if readable else -errno.ENOENT
 
         entry = self.state.get_entry(path)
         if (
@@ -4923,7 +5133,12 @@ class ICloudFS(Fuse):
                 return self.mirror.read(path, size, offset)
             except OSError as exc:
                 return -(exc.errno or errno.EIO)
-        if not entry or entry["type"] != "file" or entry["tombstone"]:
+        if not entry:
+            with self.state.lock:
+                if self._is_untracked_file(path):
+                    return self._local_only_errno("read", path, lambda: self.mirror.read(path, size, offset))
+            return -errno.ENOENT
+        if entry["type"] != "file" or entry["tombstone"]:
             return -errno.ENOENT
 
         try:
@@ -5080,10 +5295,10 @@ class ICloudFS(Fuse):
         try:
             with self.state.lock:
                 entry = self.state.get_entry(path)
-                if not entry:
+                if not entry and not self.mirror.is_dir(path):
                     return -errno.ENOENT
                 self.mirror.remove_dir(path)
-                if entry["remote_drivewsid"]:
+                if entry and entry["remote_drivewsid"]:
                     self.state.mark_tombstone(path)
                     self.state.queue_op("delete", path)
                 else:
@@ -5106,11 +5321,13 @@ class ICloudFS(Fuse):
         try:
             with self.state.lock:
                 entry = self.state.get_entry(path)
-                if not entry:
+                if not entry and not self._is_untracked_file(path):
                     return -errno.ENOENT
                 if self.mirror.exists(path):
                     self.mirror.remove_file(path)
-                if self.state.inherit_identity(entry):
+                if not entry:
+                    pass
+                elif self.state.inherit_identity(entry):
                     pass
                 elif entry["remote_drivewsid"]:
                     self.state.mark_tombstone(path)
@@ -5152,7 +5369,7 @@ class ICloudFS(Fuse):
             # One step for the uploader, which takes a file that is missing for
             # a deleted one, and for a check, which may add something to a folder.
             with state.lock:
-                entry = state.get_entry(oldpath)
+                entry = state.get_entry(oldpath) or sync_engine.track_untracked(oldpath)
                 if not entry or not self.mirror.is_dir(os.path.dirname(newpath)):
                     return -errno.ENOENT
                 is_directory = sync_engine._is_directory_type(entry["type"])
@@ -5212,7 +5429,16 @@ class ICloudFS(Fuse):
                 source, target = self.state.get_entry(oldpath), self.state.get_entry(newpath)
                 ready = source and target and not is_placeholder(source) and target["type"] == "file"
                 if ready:
-                    self.mirror.rename_path(oldpath, newpath)
+                    if not target["dirty"] or is_placeholder(target):
+                        # First, so that a crash in between can't leave a change that nobody knows of.
+                        if is_placeholder(target):
+                            self.mirror.remove_tree(newpath)  # Its zeros would count as contents.
+                        self.state.mark_dirty(newpath, new_contents=True)
+                    try:
+                        self.mirror.rename_path(oldpath, newpath)
+                    except Exception:
+                        self.state.upsert_entry(target)
+                        raise
                     stats = self.mirror.stat_local(newpath)
                     self.state.replace_file(
                         oldpath, newpath, stats.st_size, int(stats.st_mtime), source["local_sha256"]

@@ -1406,6 +1406,7 @@ class LocalDesktopTrashTests(DesktopTestCase):
 
         def undo_then_crawl():
             self.fs.rename(self.TRASH + "/files/proj", "/proj")
+            self.engine._request_folders = Mock(return_value={"remote-/proj": {"parentId": "TRASH_ROOT"}})
             for started in (int(time.time()) - 60, int(time.time()) + 60):
                 self.engine._apply_remote_snapshot({}, crawl_started_at=started)
 

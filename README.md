@@ -220,7 +220,9 @@ With this config:
 - Everything else on iCloud → stubs only; mutations rejected
 
 A stub shows a file's name, size and date. Opening one fails with `EACCES`,
-since its contents are never downloaded.
+since its contents are never downloaded. Folders outside `sync_paths` are not
+checked for changes either: they keep showing what was in them when they last
+were.
 
 For a rename or move, both the source and destination must be permitted. A
 folder that has something excluded in it can't be renamed, moved or trashed.
