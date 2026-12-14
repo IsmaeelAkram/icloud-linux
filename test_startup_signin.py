@@ -18,6 +18,7 @@ from pyicloud.exceptions import (
 from driver import (
     SIGN_IN_ADVICE,
     STARTUP_NETWORK_WAIT_SECONDS,
+    ICloudAdapter,
     ICloudFS,
     ICloudSyncEngine,
     LocalMirror,
@@ -134,6 +135,16 @@ class StartupSignInTests(unittest.TestCase):
         self.assertTrue(warnings[0].endswith("; retrying in 5s"), warnings[0])
         self.assertTrue(warnings[1].startswith("Can't reach iCloud yet (attempt 2): "), warnings[1])
         self.assertEqual(self.logged("error"), [])
+
+    def test_requests_get_timeouts_from_the_first_one_on(self):
+        mounted = []
+        self.api.session.mount.side_effect = lambda prefix, adapter: mounted.append((prefix, type(adapter)))
+        self.api.authenticate.side_effect = lambda: self.assertEqual(mounted, [("https://", ICloudAdapter)])
+
+        self.init_icloud()
+
+        self.api.authenticate.assert_called_once_with()
+        self.assertIsNone(self.fs.auth_failure)
 
     def test_still_offline_after_the_wait_starts_unauthenticated(self):
         self.probe.side_effect = dns_failure()

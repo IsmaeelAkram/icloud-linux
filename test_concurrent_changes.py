@@ -531,6 +531,7 @@ class DownloadTests(ConcurrencyTestCase):
     def test_failed_download_of_a_new_version_does_not_turn_zeros_into_contents(self):
         self.engine.ensure_local_file("/A/x")
         self.engine.revalidate_on_open = True
+        self.engine.revalidate_ttl_seconds = 0  # It has just been listed.
         self.change_on_icloud("/A/x")
 
         def change_again_and_fail(*args, **kwargs):

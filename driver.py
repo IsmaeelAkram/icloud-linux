@@ -4,6 +4,7 @@ import atexit
 import datetime
 import errno
 import hashlib
+import io
 import json
 import logging
 import math
@@ -21,6 +22,7 @@ import uuid
 from contextlib import closing, contextmanager
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, wait as wait_for_futures
+from urllib.parse import urlsplit
 
 import fuse
 import pyicloud.exceptions
@@ -35,6 +37,8 @@ from pyicloud.exceptions import (
     PyiCloudFailedLoginException,
 )
 from pyicloud.services.drive import DriveNode
+from requests.adapters import HTTPAdapter
+from requests.exceptions import ConnectTimeout
 
 try:  # Both ship with pyicloud; classify_icloud_error() copes without them.
     import requests.exceptions as requests_exceptions
@@ -198,6 +202,47 @@ def _error_summary(exc, limit=200):
     for marker in ("{", "<"):
         text = text.split(marker, 1)[0]
     return text.rstrip(" :")[:limit] or type(exc).__name__
+
+
+class ICloudAdapter(HTTPAdapter):
+    """Sends pyicloud's requests, and doesn't wait for an answer forever.
+
+    Without a timeout, a connection that died silently, for example while the
+    computer was asleep, can block the thread that uses it until a restart.
+    """
+
+    # Seconds for connecting and for each wait for data, unless a request has its own.
+    TIMEOUT = (15, 60)
+    # While something is sent, the first one is for each piece of it.
+    UPLOAD_TIMEOUT = (300, 300)
+    # After failing to connect in time, how long further requests to that
+    # server fail at once, so that they don't each wait in turn.
+    UNREACHABLE_SECONDS = 10
+
+    def __init__(self):
+        super().__init__()
+        self.unreachable = {}  # {server: when connecting to it timed out (monotonic)}
+
+    def send(self, request, stream=False, timeout=None, **kwargs):
+        server = urlsplit(request.url).netloc
+        failed_at = self.unreachable.get(server)
+        if failed_at is not None and time.monotonic() - failed_at < self.UNREACHABLE_SECONDS:
+            raise ConnectTimeout(f"Could not connect to {server} a moment ago", request=request)
+        is_upload = request.headers.get("Content-Type", "").startswith("multipart/form-data")
+        if is_upload and isinstance(request.body, bytes):
+            # Bytes are sent in one piece, so a large file would have to be
+            # sent within the timeout. A file object is sent in small ones.
+            # In a copy, as the request may be sent again after a redirect.
+            request = request.copy()
+            request.body = io.BytesIO(request.body)
+        timeout = timeout or (self.UPLOAD_TIMEOUT if is_upload else self.TIMEOUT)
+        try:
+            response = super().send(request, stream=stream, timeout=timeout, **kwargs)
+        except ConnectTimeout:
+            self.unreachable[server] = time.monotonic()
+            raise
+        self.unreachable.pop(server, None)
+        return response
 
 
 class ReauthRequired(RuntimeError):
@@ -1348,6 +1393,7 @@ class ICloudSyncEngine:
     FOLDERS_PER_REQUEST = 25
     # How long to use pyicloud's drive object before asking for it again (see drive).
     DRIVE_RENEW_SECONDS = 600
+    DRIVE_RETRY_SECONDS = 60  # The same after that failed.
     # Wait this long before repeating a request that iCloud throttled.
     THROTTLED_RETRY_SECONDS = 3
     # If that doesn't help, a crawl pauses this long once and then gives up.
@@ -1374,6 +1420,8 @@ class ICloudSyncEngine:
     FOLDER_WAITS_WINDOW_SECONDS = 10
     FOLDER_SLOW_SECONDS = 30
     FOLDER_QUICK_SECONDS = 5
+    # How long opening a file doesn't check it after iCloud didn't answer such a check.
+    REVALIDATE_PAUSE_SECONDS = 30
     # A program that walks the whole drive opens every folder. Past this many
     # waiting folders, the rest are left to the next full crawl.
     OPENED_FOLDER_LIMIT = 200
@@ -1459,6 +1507,7 @@ class ICloudSyncEngine:
         self.revalidate_ttl_seconds = max(0, int(revalidate_ttl_seconds))
         self.revalidate_timeout_seconds = max(1, int(revalidate_timeout_seconds))
         self.revalidated_at = {}
+        self.revalidate_paused_until = 0
         # {drivewsid: when} for remote items this driver deleted or replaced, or
         # saw replaced. A crawl that was already running may have listed them.
         self.retired_remote_ids = {}
@@ -1487,6 +1536,9 @@ class ICloudSyncEngine:
         self.active_folders = {}
         self.folder_listed_at = {}
         self.opened_folders = {}
+        # Held while asking for the drive object, so only waited for if there is
+        # none yet. May be taken while holding any lock that may be held during
+        # a request; nothing else is taken while holding it.
         self.drive_lock = threading.Lock()
         self.known_drive = None
         self.drive_renew_at = 0
@@ -1511,11 +1563,29 @@ class ICloudSyncEngine:
         to iCloud, to check that the session may still use iCloud Drive. Here
         that happens now and then, and after the session was refused.
         """
-        with self.drive_lock:
+        drive = self.known_drive
+        if drive is not None and time.monotonic() < self.drive_renew_at:
+            return drive
+        # One thread asks, which can take minutes; the others go on with the known one.
+        if not self.drive_lock.acquire(blocking=drive is None):
+            return drive
+        try:
             if self.known_drive is None or time.monotonic() >= self.drive_renew_at:
-                self.known_drive = self.api.drive
-                self.drive_renew_at = time.monotonic() + self.DRIVE_RENEW_SECONDS
+                self._renew_drive()
             return self.known_drive
+        finally:
+            self.drive_lock.release()
+
+    def _renew_drive(self):
+        """Ask pyicloud for its drive object; raise if there is none or iCloud refuses the session."""
+        try:
+            self.known_drive = self.api.drive
+            self.drive_renew_at = time.monotonic() + self.DRIVE_RENEW_SECONDS
+        except Exception as exc:
+            self.drive_renew_at = time.monotonic() + self.DRIVE_RETRY_SECONDS
+            if self.known_drive is None or classify_icloud_error(exc) in ("auth", "terms"):
+                raise
+            self.logger.warning("Could not check the iCloud session, going on with it: %s", _error_summary(exc))
 
     def _log_sync(self, event, level=logging.INFO, **fields):
         details = " ".join(f"{key}={value!r}" for key, value in fields.items() if value is not None)
@@ -1933,7 +2003,14 @@ class ICloudSyncEngine:
         ):
             return False
 
+        def listed_recently():
+            age = time.time() - self.listed_at.get(entry["remote_drivewsid"], 0)
+            # If it is listed under another name, something else may have this one.
+            return 0 <= age < self.revalidate_ttl_seconds and self.state.is_in_place(path, entry["synced_path"])
+
         now = time.monotonic()
+        if now < self.revalidate_paused_until or listed_recently():
+            return False
         with self.revalidate_lock:
             last = self.revalidated_at.get(path)
             if last is not None and now - last < self.revalidate_ttl_seconds:
@@ -1944,8 +2021,13 @@ class ICloudSyncEngine:
         name = os.path.basename(path)
         request_started = time.monotonic()
         listed_at = time.time()
+
+        def check():
+            # The check of another file in the folder may have been waiting before this one.
+            return None if listed_recently() else self._refresh_child_meta(parent_path, name)
+
         try:
-            future = self.revalidate_executor.submit(self._refresh_child_meta, parent_path, name)
+            future = self.revalidate_executor.submit(check)
             meta = future.result(timeout=self.revalidate_timeout_seconds)
         except KeyError:
             # Gone (or renamed) remotely; the next metadata crawl handles that.
@@ -1953,12 +2035,18 @@ class ICloudSyncEngine:
             return False
         except Exception as exc:
             category = self._note_api_error(exc, "revalidate", path)
+            if isinstance(exc, FuturesTimeoutError):
+                future.cancel()
+            if isinstance(exc, FuturesTimeoutError) or category == "network":
+                self._pause_revalidation()
             self._log_sync(
                 "revalidate-failed",
                 level=logging.DEBUG if category in ("auth", "terms") else logging.WARNING,
                 path=path,
                 error=str(exc) or type(exc).__name__,
             )
+            return False
+        if meta is None:
             return False
         self._note_api_ok(request_started)
 
@@ -2019,6 +2107,8 @@ class ICloudSyncEngine:
         try:
             self.ensure_local_file(path)
         except Exception as exc:
+            if classify_icloud_error(exc) == "network":
+                self._pause_revalidation()
             with self.state.lock:
                 current = self.state.get_entry(path)
                 if (
@@ -2034,6 +2124,9 @@ class ICloudSyncEngine:
             return False
         self._log_sync("revalidate-refreshed", level=logging.INFO, path=path)
         return True
+
+    def _pause_revalidation(self):
+        self.revalidate_paused_until = time.monotonic() + self.REVALIDATE_PAUSE_SECONDS
 
     def _crawl_remote_snapshot(self, result=None):
         """Return {drivewsid: meta} for every remote entry the crawl could list.
@@ -4283,8 +4376,15 @@ class ICloudSyncEngine:
         parent = parent or self._remote_node_for_path(parent_path)
         if parent is None:
             raise RuntimeError(f"Missing remote parent: {parent_path}")
+        listed_at = time.time()
         children = parent.get_children(force=True)
         self._check_not_deleted(parent)
+        if self.revalidate_on_open:
+            # The files it shows to be current don't each need such a check when they are opened.
+            for child in children:
+                meta = self._node_to_meta(child, parent_path.rstrip("/") + "/" + child.name)
+                if self._is_unchanged_file(meta):
+                    self._note_listed(meta["remote_drivewsid"], listed_at)
         if find is None:
             child = next((child for child in children if child.name == child_name), None)
         else:
@@ -4803,6 +4903,7 @@ class ICloudFS(Fuse):
             self.api = PyiCloudService(username, password,
                                        cookie_directory=cookie_dir,
                                        authenticate=False)
+            self.api.session.mount("https://", ICloudAdapter())
             if _partition:
                 self.api._setup_endpoint = (
                     f"https://p{_partition}-setup.icloud.com/setup/ws/1"

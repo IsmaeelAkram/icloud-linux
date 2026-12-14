@@ -69,10 +69,12 @@ auto_sync: true
 # false (default) — opening a file that is already cached serves the local copy;
 #                   remote edits arrive only via the periodic metadata crawl.
 # true            — opening a cached, unmodified file first lists its parent
-#                   folder in iCloud (one request). If the remote version changed,
-#                   the new version is downloaded before the open completes. On any
-#                   error or timeout the cached copy is served as before. Files with
-#                   unsynced local edits are never touched.
+#                   folder in iCloud (one request), unless that was just listed. If
+#                   the remote version changed, the new version is downloaded before
+#                   the open completes. On any error or timeout the cached copy is
+#                   served as before, and if iCloud didn't answer, other files are
+#                   opened without this check for half a minute. Files with unsynced
+#                   local edits are never touched.
 #                   Opening a folder also re-lists it in the background, and
 #                   again about once a minute while it is in use. Opening
 #                   a folder waits up to two seconds for iCloud's answer; if

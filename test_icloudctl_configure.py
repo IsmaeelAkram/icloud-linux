@@ -138,6 +138,33 @@ class IcloudctlConfigureTests(unittest.TestCase):
     def config_mode(self):
         return stat.S_IMODE(os.stat(self.config_file).st_mode)
 
+    def test_init_writes_paths_that_systemd_reads_back_unchanged(self):
+        checkout = os.path.join(self.root, 'a $HOME ${HOME} 100% "b')
+        os.makedirs(os.path.join(checkout, ".venv", "bin"))
+        for name in ("python", "pip"):
+            path = os.path.join(checkout, ".venv", "bin", name)
+            shutil.copy(os.path.join(self.root, "stubs", "systemctl"), path)
+        for name in ("icloudctl", "config.example.yaml"):
+            shutil.copy(os.path.join(REPO_DIR, name), checkout)
+        mount_dir = os.path.join(self.home, "my $HOME ${HOME}")
+        subprocess.run(
+            ["bash", os.path.join(checkout, "icloudctl"), "init", mount_dir],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, check=True,
+        )
+        with open(os.path.join(self.home, ".config", "systemd", "user", "icloud.service"), encoding="utf-8") as handle:
+            unit = dict(line.split("=", 1) for line in handle.read().splitlines() if "=" in line)
+
+        program, *arguments = [word.replace("%%", "%") for word in shlex.split(unit["ExecStart"])]
+        # systemd turns "$$" into "$" in arguments, but not in the program's path.
+        self.assertEqual(program, os.path.join(checkout, ".venv", "bin", "python"))
+        self.assertNotIn("$", "".join(arguments).replace("$$", ""))
+        self.assertEqual(
+            [argument.replace("$$", "$") for argument in arguments],
+            [os.path.join(checkout, "driver.py"), "-f", "-c", self.config_file, mount_dir],
+        )
+        for key in ("ExecStartPre", "ExecStop", "ExecStopPost"):
+            self.assertEqual(shlex.split(unit[key])[-1], arguments[-1])
+
     def test_update_changes_only_the_credential_lines(self):
         self.write_config(CUSTOM_CONFIG)
 

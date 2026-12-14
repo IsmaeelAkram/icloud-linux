@@ -910,6 +910,94 @@ class RevalidateOnOpenTests(unittest.TestCase):
         finally:
             release.set()
 
+    def add_files(self, *names):
+        entry = self.state.get_entry(self.PATH)
+        paths = []
+        for name in names:
+            path = "/docs/" + name
+            paths.append(path)
+            self.mirror.write(path, b"old", 0)
+            self.state.upsert_entry(
+                {**entry, "path": path, "synced_path": path, "remote_drivewsid": name, "remote_docwsid": name}
+            )
+        return paths
+
+    def test_opens_do_not_keep_waiting_while_icloud_gives_no_answer(self):
+        paths = self.add_files("b.txt", "c.txt", "d.txt")
+        answer = threading.Event()
+        calls = []
+
+        def hang(_parent, name):
+            calls.append(name)
+            answer.wait(10)
+            return self._remote()
+
+        self.engine.revalidate_timeout_seconds = 1
+        self.engine._refresh_child_meta = hang
+        try:
+            first = threading.Thread(target=self.fs.open, args=(self.PATH, os.O_RDONLY))
+            second = threading.Thread(target=self.fs.open, args=(paths[0], os.O_RDONLY))
+            first.start()
+            second.start()
+            first.join(5)
+            second.join(5)
+            started = time.monotonic()
+            for path in paths[1:]:
+                self.assertEqual(self.fs.open(path, os.O_RDONLY), 0)
+            self.assertLess(time.monotonic() - started, 0.9)
+        finally:
+            answer.set()
+        # The check that had to wait for the one without an answer isn't made up for.
+        self.engine.revalidate_executor.submit(lambda: None).result(5)
+        self.assertEqual(len(calls), 1)
+
+        self.engine.revalidate_paused_until -= self.engine.REVALIDATE_PAUSE_SECONDS
+        self.assertEqual(self.fs.open(paths[1], os.O_RDONLY), 0)
+        self.assertEqual(calls[1:], ["c.txt"])
+
+    def test_network_error_pauses_checks_but_others_do_not(self):
+        paths = self.add_files("b.txt", "c.txt", "d.txt")
+        self.engine._refresh_child_meta = Mock(side_effect=RuntimeError("odd answer"))
+        self.fs.open(self.PATH, os.O_RDONLY)
+        self.engine._refresh_child_meta.side_effect = requests.exceptions.ConnectionError("no network")
+        self.fs.open(paths[0], os.O_RDONLY)
+        self.fs.open(paths[1], os.O_RDONLY)
+        self.assertEqual(self.engine._refresh_child_meta.call_count, 2)
+
+    def test_one_listing_is_enough_for_a_folder(self):
+        paths = self.add_files("b.txt", "c.txt", "d.txt")
+        data = {"type": "FILE", "size": 3, "dateModified": "1970-01-01T00:01:40Z"}
+        children = [Mock(data={**data, "drivewsid": "file-1", "docwsid": "doc-1", "etag": "etag-1"})]
+        children[0].name = "a.txt"
+        for path in paths:
+            name = os.path.basename(path)
+            etag = "etag-2" if name == "d.txt" else "etag-1"
+            children.append(Mock(data={**data, "drivewsid": name, "docwsid": name, "etag": etag}))
+            children[-1].name = name
+        self._serve_download(b"new")
+        folder = Mock(data={})
+        folder.get_children.return_value = children
+        self.engine._remote_node_for_path = Mock(return_value=folder)
+
+        contents = {}
+        for path in [self.PATH, *paths]:
+            self.assertEqual(self.fs.open(path, os.O_RDONLY), 0)
+            contents[path] = self.fs.read(path, 100, 0)
+
+        # A file with a new version is asked about again, right before it is downloaded.
+        self.assertEqual(folder.get_children.call_count, 2)
+        self.assertEqual(contents, {self.PATH: b"old", paths[0]: b"old", paths[1]: b"old", paths[2]: b"new"})
+
+    def test_file_listed_a_while_ago_is_checked(self):
+        self.engine._refresh_child_meta = Mock(return_value=self._remote(etag="etag-2", mtime=200))
+        self._serve_download(b"new")
+        self.engine._note_listed("file-1", time.time())
+        self.fs.open(self.PATH, os.O_RDONLY)
+        self.engine._refresh_child_meta.assert_not_called()
+        self.engine.listed_at["file-1"] -= self.engine.revalidate_ttl_seconds
+        self.fs.open(self.PATH, os.O_RDONLY)
+        self.assertEqual(self.fs.read(self.PATH, 100, 0), b"new")
+
     def test_download_failure_rolls_back_to_cached_copy(self):
         self.engine._refresh_child_meta = Mock(return_value=self._remote(etag="etag-2", mtime=200))
         node = Mock()

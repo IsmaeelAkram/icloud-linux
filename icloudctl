@@ -40,7 +40,15 @@ systemd_quote_arg() {
   value=${value//\\/\\\\}
   value=${value//\"/\\\"}
   value=${value//%/%%}
+  value=${value//\$/\$\$}
   printf '"%s"' "$value"
+}
+
+# Unlike in arguments, systemd doesn't turn "$$" into "$" in the path of the program.
+systemd_quote_program() {
+  local quoted
+  quoted="$(systemd_quote_arg "$1")"
+  printf '%s' "${quoted//\$\$/\$}"
 }
 
 ensure_dirs() {
@@ -68,7 +76,7 @@ write_service() {
   local python_bin="$REPO_DIR/.venv/bin/python"
   local driver_py="$REPO_DIR/driver.py"
   local python_bin_q driver_py_q config_file_q mount_dir_q
-  python_bin_q="$(systemd_quote_arg "$python_bin")"
+  python_bin_q="$(systemd_quote_program "$python_bin")"
   driver_py_q="$(systemd_quote_arg "$driver_py")"
   config_file_q="$(systemd_quote_arg "$CONFIG_FILE")"
   mount_dir_q="$(systemd_quote_arg "$mount_dir")"

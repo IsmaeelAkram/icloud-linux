@@ -342,7 +342,7 @@ When running under systemd (no TTY), a failed auth parks the service in unauthen
 - this program's files are missing or changed: run `./icloudctl restart`; if the checkout was moved, run `./icloudctl init` from its new location first
 - anything else: see the `Failed to connect to iCloud` error just before; if it persists, run `./icloudctl reauth`
 
-At boot the service often starts before the network is up, so it keeps trying to reach iCloud for up to 2 minutes (logging `Can't reach iCloud yet`) before it gives up. Meanwhile nothing is mounted, so the folder is empty.
+At boot the service often starts before the network is up, so it keeps trying to reach iCloud for up to 2 minutes (logging `Can't reach iCloud yet`) before it gives up and mounts the files that are already downloaded, read-only. Until then nothing is mounted, so the folder is empty. Don't save anything in it yet: that would be hidden once iCloud Drive is mounted over it.
 
 ### I want to rebuild everything locally
 

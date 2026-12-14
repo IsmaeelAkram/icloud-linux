@@ -1,6 +1,7 @@
 """Batched crawl requests, and re-listing folders when they are opened."""
 import io
 import os
+import threading
 import time
 from unittest.mock import Mock, patch
 
@@ -204,6 +205,60 @@ class DriveObjectTests(FolderTestCase):
         self.engine._note_api_error(driver.PyiCloudAPIResponseException("Missing X-APPLE-WEBAUTH-TOKEN cookie", 421), "test")
         self.assertIs(self.engine.drive, self.remote)
         self.assertEqual(len(self.reads), 3)
+
+    def use_api(self, answer):
+        """Have the next check of the session, due now, run *answer*()."""
+        self.assertIs(self.engine.drive, self.remote)
+        self.engine.api = type("Api", (), {"drive": property(lambda _self: answer())})()
+        self.engine.drive_renew_at = 0
+
+    def test_one_check_without_an_answer_does_not_stop_the_others(self):
+        asked, answered = threading.Event(), threading.Event()
+
+        def hang():
+            asked.set()
+            answered.wait(10)
+            return self.remote
+
+        self.use_api(hang)
+        got = []
+        threads = [threading.Thread(target=lambda: got.append(self.engine.drive), daemon=True) for _ in range(3)]
+        try:
+            threads[0].start()
+            self.assertTrue(asked.wait(5))
+            for thread in threads[1:]:
+                thread.start()
+            for thread in threads[1:]:
+                thread.join(2)
+            self.assertEqual(got, [self.remote] * 2)
+        finally:
+            answered.set()
+            for thread in threads:
+                thread.join(5)
+        self.assertEqual(got, [self.remote] * 3)
+
+    def test_failed_check_is_not_repeated_by_every_request(self):
+        failures = []
+
+        def fail():
+            failures.append(1)
+            raise requests.exceptions.ConnectionError("no answer")
+
+        self.use_api(fail)
+        self.assertIs(self.engine.drive, self.remote)
+        self.assertIs(self.engine.drive, self.remote)
+        self.assertEqual(len(failures), 1)
+        self.engine.drive_renew_at -= self.engine.DRIVE_RETRY_SECONDS
+        self.assertIs(self.engine.drive, self.remote)
+        self.assertEqual(len(failures), 2)
+
+    def test_refused_session_is_reported(self):
+        def refuse():
+            raise driver.PyiCloudAPIResponseException("Missing X-APPLE-WEBAUTH-TOKEN cookie", 421)
+
+        self.use_api(refuse)
+        with self.assertRaises(driver.PyiCloudAPIResponseException):
+            self.engine.drive
 
 
 class FolderRefreshTests(FolderTestCase):
