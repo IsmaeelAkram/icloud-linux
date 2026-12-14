@@ -257,6 +257,10 @@ The mirror is a plain directory on disk — reads are instant, no network involv
 
 Saving a file uploads it as a new version of the same iCloud file. iCloud keeps the old version until the new one has arrived, so a failed upload loses nothing. This also holds for programs that save by writing a temporary file and renaming it over the original.
 
+A file is uploaded once the program that writes it has closed it or has not written to it for a minute. While it is being written for longer than that, for example by a large copy, it is uploaded every 10 minutes.
+
+If iCloud refuses a change, for example because the storage is full, it is sent again in the next upload pass, and then after 1, 2, 4 and so on up to 60 minutes. When iCloud answers that there were too many requests, all uploads and background downloads pause, for a minute at first and for up to half an hour if that goes on. `icloudctl sync` tries everything at once.
+
 If the file was changed on another device since the last check, both versions are kept: yours gets `.local-conflict-<time>` added to its name.
 
 If another device has used a name that you give to a file here, and that wasn't noticed yet, iCloud adds a number to the name of yours (`report 2.pdf`). The next check gives it that name here too, and adds the other file.

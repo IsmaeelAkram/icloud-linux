@@ -326,5 +326,204 @@ class UntrackedTests(StartupTestCase):
         self.assert_everywhere({**self.expected, "/D/z": b"/D/z"})
 
 
+class ImpossibleEntryTests(StartupTestCase):
+    """An entry that can't be put in order, as older versions could leave, doesn't stop the start."""
+
+    def test_below_a_file(self):
+        self.have("/todo", "/to do/", "/to do/2026/", "/to do/2026/a", "/z")
+        self.mirror.remove_tree("/to do/2026")
+        for path in ("/to do/2026", "/to do/2026/a"):
+            self.state.conn.execute(
+                "UPDATE entries SET path = ?, parent_path = ? WHERE path = ?",
+                (path.replace("to do", "todo"), path.replace("to do", "todo").rsplit("/", 1)[0], path),
+            )
+        self.state.conn.commit()
+        self.mirror.remove_file("/z")
+        self.restart()
+        self.assertEqual([entry["path"] for entry in self.state.list_entries()], ["/to do", "/todo", "/z"])
+        self.assertEqual(self.mirror.stat_local("/z").st_size, 2)
+        self.assert_everywhere({
+            "/to do": None, "/to do/2026": None, "/to do/2026/a": b"/to do/2026/a", "/todo": b"/todo", "/z": b"/z",
+        })
+
+    def test_of_another_type(self):
+        self.have("/A/", "/b")
+        self.mirror.remove_dir("/A")
+        self.mirror.write("/A", b"the only copy", 0)
+        self.mirror.remove_file("/b")
+        self.mirror.ensure_dir("/b")
+        self.mirror.write("/b/x", b"x", 0)
+        self.restart()
+        self.assertEqual(self.mirror.read("/A", 100, 0), b"the only copy")
+        self.crawl()
+        local = self.local()
+        copies = sorted(path for path in local if ".local-conflict-" in path)
+        self.assert_everywhere({
+            "/A": None, "/b": b"/b", copies[0]: b"the only copy", copies[1]: None, copies[1] + "/x": b"x",
+        })
+
+    def test_full_disk_does_stop_it(self):
+        self.have("/A/")
+        self.mirror.remove_dir("/A")
+        with patch.object(self.mirror, "ensure_dir", side_effect=OSError(errno.ENOSPC, "full")):
+            with self.assertRaises(OSError):
+                self.engine._reconcile_persistent_cache()
+        self.assertTrue(self.state.get_entry("/A"))
+
+
+class OlderVersionTestCase(StartupTestCase):
+    def upgrade(self, **entries):
+        """Start on what an older version has left, after the given changes to entries."""
+        for path, values in entries.items():
+            self.state.upsert_entry({**self.state.get_entry(path), **values})
+        with self.state.transaction():
+            self.state.conn.execute("PRAGMA user_version = 0")
+        self.restart()
+
+
+class FailedSaveTests(OlderVersionTestCase):
+    """A save by renaming a file over another failed in older versions, after the mirror had the new contents."""
+
+    DELETED = {"tombstone": True, "dirty": True}
+
+    def test_over_a_downloaded_file(self):
+        self.have("/a", "/b")
+        item = self.cloud.find("/a")
+        self.mirror.write("/a", b"the only copy", 0)
+        self.mirror.remove_file("/b")
+        self.upgrade(**{"/a": self.DELETED, "/b": self.DELETED})
+        self.assertEqual(self.read("/a"), b"the only copy")
+        self.assert_everywhere({"/a": b"the only copy"})
+        self.assertEqual(self.cloud.find("/a"), item)
+
+    def test_over_a_file_that_is_not_downloaded(self):
+        self.have_placeholders("/a", "/touched")
+        self.mirror.remove_file("/a")
+        self.mirror.write("/a", b"the only copy", 0)
+        self.upgrade(**{path: {"dirty": True} for path in ("/a", "/touched")})
+        self.assert_everywhere({"/a": b"the only copy", "/touched": b"/touched"})
+
+    def test_over_a_file_that_icloud_does_not_have_any_more(self):
+        self.have_placeholders("/a")
+        del self.cloud.items[self.cloud.find("/a")]
+        self.state.clear_remote_identity("/a")
+        self.mirror.remove_file("/a")
+        self.mirror.write("/a", b"the only copy", 0)
+        self.upgrade()
+        self.assert_everywhere({"/a": b"the only copy"})
+
+    def test_over_a_folder(self):
+        for tombstone in (True, False):
+            with self.subTest(tombstone=tombstone):
+                self.have("/A/")
+                self.mirror.remove_dir("/A")
+                self.mirror.write("/A", b"the only copy", 0)
+                self.upgrade(**{"/A": {"dirty": True, "tombstone": tombstone}})
+                self.assert_everywhere({"/A": b"the only copy"})
+                self.remove("/A")
+                self.assert_everywhere({})
+
+    def test_folder_over_a_deleted_one(self):
+        self.have("/build/", "/build/x", "/new/", "/new/edited")
+        self.mirror.write("/new/edited", b"the only copy", 0)
+        self.mirror.write("/new/added", b"added", 0)
+        self.mirror.remove_tree("/build")
+        self.mirror.rename_path("/new", "/build")
+        self.upgrade(**{path: self.DELETED for path in ("/build", "/build/x")})
+        self.assert_everywhere({
+            "/build": None, "/build/added": b"added", "/build/edited": b"the only copy",
+            "/new": None, "/new/edited": b"/new/edited",
+        })
+
+    def test_is_looked_for_only_once(self):
+        self.have("/a", "/A/")
+        self.upgrade()
+        self.assertFalse(self.state.is_from_older_version())
+        self.state.mark_tombstone("/a")
+        self.restart()
+        self.assertTrue(self.state.get_entry("/a")["tombstone"])
+
+
+class UnknownVersionTests(OlderVersionTestCase):
+    """Older versions could take the contents here for those iCloud has, although they differ."""
+
+    def check_kept(self, path, here, on_icloud):
+        self.crawl()
+        self.engine.sync_dirty_entries()
+        copy = next(found for found in self.local() if ".local-conflict-" in found)
+        self.assert_everywhere({path: on_icloud, copy: here})
+        self.remove(copy)
+        self.assert_everywhere({path: on_icloud})
+
+    def test_renamed_and_then_saved(self):
+        self.have("/a")
+        self.mirror.write("/a", b"saved here", 0)
+        self.upgrade(**{"/a": {"local_sha256": self.mirror.file_sha256("/a")}})
+        self.check_kept("/a", b"saved here", b"/a")
+
+    def test_saved_over_a_file_that_is_not_downloaded(self):
+        self.have_placeholders("/a")
+        self.mirror.remove_file("/a")
+        self.mirror.write("/a", b"saved here", 0)
+        self.upgrade()
+        self.check_kept("/a", b"saved here", b"/a")
+
+    def test_same_contents(self):
+        # iCloud reports another size for a package than that of its download.
+        self.have("/package", "/a", "/Excluded/", "/Excluded/b")
+        self.have_placeholders("/c")
+        self.engine.exclude_paths = ["/Excluded"]
+        self.upgrade(**{"/package": {"size": 1}, "/Excluded/b": {"size": 1}})
+        self.assertEqual([entry["path"] for entry in self.state.list_dirty_entries()], ["/package"])
+        get_file = self.cloud.get_file = Mock(side_effect=self.cloud.get_file)
+        for _ in range(2):
+            self.crawl()
+            self.engine.sync_dirty_entries()
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(get_file.call_count, 2)  # For the comparison, and to download /c.
+        self.restart()
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(self.local(), {
+            "/Excluded": None, "/Excluded/b": b"/Excluded/b", "/a": b"/a", "/c": b"/c", "/package": b"/package",
+        })
+
+
+class UnfinishedFolderRenameTests(StartupTestCase):
+    """A rename of a folder that went halfway, here or on iCloud, is finished by the next checks."""
+
+    def test_files_that_stayed_in_the_old_folder(self):
+        # An older version put them back there, and then sent the rename.
+        self.have("/Old/", "/Old/a", "/Old/b")
+        self.rename("/Old", "/New")
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.fs.mkdir("/Old", 0o755), 0)
+        for path in ("/New/a", "/New/b"):
+            self.mirror.rename_path(path, path.replace("New", "Old"))
+            self.state.rename_tree(path, path.replace("New", "Old"), root_dirty=False)
+        self.change_on_icloud("/New/b")
+        self.assert_everywhere({"/New": None, "/New/a": b"/Old/a", "/New/b": b"theirs, and longer", "/Old": None})
+
+    def test_placeholder_with_the_new_name(self):
+        """The program was killed while it removed a file that wasn't downloaded."""
+        self.have("/Old/", "/Old/a")
+        self.have_placeholders("/New")
+        with patch.object(self.mirror, "remove_tree", side_effect=SystemExit), self.assertRaises(SystemExit):
+            del self.cloud.items[self.cloud.find("/New")]
+            self.cloud.items[self.cloud.find("/Old")].update(name="New", structure=2)
+            self.crawl()
+        self.restart()
+        self.assert_everywhere({"/New": None, "/New/a": b"/Old/a"})
+
+    def test_untracked_folder_with_the_new_name(self):
+        self.have("/Old/", "/Old/a")
+        self.mirror.write("/New/a", b"the only copy", 0)
+        self.cloud.items[self.cloud.find("/Old")].update(name="New", structure=2)
+        self.crawl()
+        copy = next(path for path in self.local() if ".local-conflict-" in path)
+        self.assert_everywhere({
+            "/New": None, "/New/a": b"/Old/a", copy: None, copy + "/a": b"the only copy",
+        })
+
+
 if __name__ == "__main__":
     unittest.main()

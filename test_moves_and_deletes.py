@@ -126,7 +126,8 @@ class FakeICloud:
 
     def _change(self, what, remote_id, etag, **changes):
         path = self.path(remote_id)
-        if (what, path) in self.refuse or path.startswith(TRASH_PARENT_ID):
+        into_itself = what == "move" and (self.path(changes["parent"]) + "/").startswith(path + "/")
+        if (what, path) in self.refuse or path.startswith(TRASH_PARENT_ID) or into_itself:
             return {"items": [{"drivewsid": remote_id, "parentId": self.items[remote_id]["parent"], "status": "UNKNOWN"}]}
         if etag != self._data(remote_id)["etag"]:
             return {"items": [{**self._data(remote_id), "status": "ETAG_CONFLICT"}]}

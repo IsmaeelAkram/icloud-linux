@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import driver
 import sync
 import test_concurrent_changes
 from driver import TRASH_PARENT_ID, SyncState
@@ -288,6 +289,16 @@ class CheckedWhileSendingTests(UploadTestCase):
         self.during_the_upload(undo)
         self.assertIn(("rename", "/A"), self.cloud.log)
         self.assert_everywhere({"/A": None, "/A/y": b"/A/y", "/B": None, "/B/x": b"/A/x"})
+
+    def test_folder_trashed_and_restored_while_a_file_in_it_is_uploaded(self):
+        self.have("/D/", "/D/a")
+        self.write("/D/a", b"saved")
+        self.meanwhile(driver, "sha256_handle", lambda: self.trash("/D"), before=True)
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.tree()["/D/a"], b"saved")
+        self.undo("/D")
+        self.crawl()
+        self.assert_everywhere({"/D": None, "/D/a": b"saved"})
 
 
 class TakenNameTests(UploadTestCase):

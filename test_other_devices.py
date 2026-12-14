@@ -60,6 +60,28 @@ class RenamedFolderTests(OtherDeviceTestCase):
         self.assertTrue(self.mirror.exists("/C/B/new"))
 
 
+class OppositeMoveTests(OtherDeviceTestCase):
+    """A folder is moved into another one here, while another device moves that one into the first."""
+
+    def test_the_other_device_wins(self):
+        self.have("/A/", "/A/a", "/A/sub/", "/B/", "/B/b", "/B/sub/")
+        for place in ("/A/B", "/A/sub/B"):
+            for checks_first in (False, True):
+                with self.subTest(place=place, checks_first=checks_first):
+                    self.rename("/A", "/B/sub/mine")
+                    self.write("/B/sub/mine/new", b"new")
+                    self.move_on_icloud("/B", place)
+                    if checks_first:
+                        self.crawl()
+                    self.assert_everywhere({
+                        "/A": None, "/A/a": b"/A/a", "/A/new": b"new", "/A/sub": None,
+                        place: None, place + "/b": b"/B/b", place + "/sub": None,
+                    })
+                    self.rename(place, "/B")
+                    self.remove("/A/new")
+                    self.settle()
+
+
 class MovedIntoDeletedFolderTests(OtherDeviceTestCase):
     """Another device moves something into a folder that was deleted here, before that was sent."""
 
@@ -142,6 +164,25 @@ class ChangesInDeletedFolderTests(OtherDeviceTestCase):
 
             with patch.object(self.engine, "_send_entries", delete_first):
                 self.engine.sync_dirty_entries()
+
+    def test_file_moved_there_but_not_yet_on_icloud(self):
+        self.write("/f", b"sent before")
+        send = self.engine._send_entries
+
+        def send_then_move(entries):
+            send(entries)
+            self.rename("/f", "/P/sub/f")
+            self.write("/P/sub/f", b"changed again")
+            self.delete_on_icloud("/P")
+            return True
+
+        with patch.object(self.engine, "_send_entries", send_then_move):
+            self.engine.sync_dirty_entries()
+        self.settle()
+        self.assertEqual(self.local(), {
+            "/P": None, "/P/sub": None, "/P/sub/f": b"changed again",
+            "/Work": None, "/Work/a": b"/Work/a", "/Work/d": None, "/Work/d/e": b"/Work/d/e",
+        })
 
     def test_found_by_another_check(self):
         for look in (lambda: self.engine._refresh_folders(["/P"]), self.engine.initial_scan):
@@ -304,9 +345,22 @@ class DeletedFileTests(OtherDeviceTestCase):
         self.assert_contents(THEIRS)
 
     def test_renamed_on_another_device(self):
-        self.move_on_icloud("/a", "/b")
+        for check_first in (False, True):
+            with self.subTest(check_first=check_first):
+                self.move_on_icloud("/a", "/b")
+                self.remove("/a")
+                if check_first:
+                    self.crawl()
+                self.assert_contents()
+                self.have("/a")
+
+    def test_changed_and_renamed_to_the_name_of_a_new_file_of_the_same_size(self):
+        mine = b"m" * len(THEIRS)
         self.remove("/a")
-        self.assert_contents()
+        self.write("/new", mine)
+        self.change_on_icloud("/a", THEIRS)
+        self.move_on_icloud("/a", "/new")
+        self.assert_contents(mine, THEIRS)
 
     def test_uploaded_before(self):
         """The upload worked, but the answer got lost."""
