@@ -550,6 +550,7 @@ class DownloadTests(ConcurrencyTestCase):
         self.during_download(lambda: (self.change_on_icloud("/A/x"), self.check()))
         self.assertEqual(self.read("/A/x"), THEIRS)
         self.assertEqual(self.fs.write("/A/x", b"T", 0), 1)
+        self.assertEqual(self.fs.release("/A/x", os.O_WRONLY), 0)
         self.engine.sync_dirty_entries()
         self.assertEqual(self.cloud.tree()["/A/x"], b"T" + THEIRS[1:])
 

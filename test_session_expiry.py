@@ -673,6 +673,7 @@ class FuseHydrateSessionTests(SessionTestCase):
             with self.subTest(op=op):
                 self.engine.auth_expired_since = None
                 self.engine.auth_expired_since_mono = None
+                self.engine.no_downloads_until = 0  # The last try was a while ago.
 
                 self.assertEqual(attempt(), -errno.EIO)
 

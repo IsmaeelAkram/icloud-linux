@@ -102,8 +102,12 @@ def failure_reasons(marker):
     if error == NOT_SIGNED_IN:
         return [error]
     reasons = [error] if error else []
-    remaining = int(marker.get("uploads_remaining") or 0)
-    if remaining:
+    unfinished = int(marker.get("files_being_written") or 0)
+    if unfinished:
+        noun = "file is" if unfinished == 1 else "files are"
+        reasons.append(f"{unfinished} {noun} still being written by a program and will be uploaded after that")
+    remaining = int(marker.get("uploads_remaining") or 0) - unfinished
+    if remaining > 0:
         noun = "change" if remaining == 1 else "changes"
         reasons.append(f"{remaining} local {noun} could not be uploaded")
     folders = int(marker.get("folders_failed") or 0)
