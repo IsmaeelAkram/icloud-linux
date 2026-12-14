@@ -931,5 +931,150 @@ exit 0
 """
 
 
+class IcloudctlStatusTests(unittest.TestCase):
+    """Runs a copy of icloudctl in a fake checkout with stub system commands."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="icloudctl-status-test-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.repo = os.path.join(self.root, "repo")
+        self.home = os.path.join(self.root, "home")
+        self.stubs = os.path.join(self.root, "stubs")
+        self.runtime = os.path.join(self.root, "runtime")
+        for path in (self.repo, self.home, self.stubs, self.runtime):
+            os.makedirs(path, mode=0o700)
+        for name in ("icloudctl", "icloud_status.py"):
+            shutil.copy(os.path.join(HERE, name), os.path.join(self.repo, name))
+        os.chmod(os.path.join(self.repo, "icloudctl"), 0o755)
+        python = os.path.join(self.repo, ".venv", "bin", "python")
+        os.makedirs(os.path.dirname(python))
+        self.write(python, "#!/bin/sh\nexec %s \"$@\"\n" % sys.executable, executable=True)
+        self.write(os.path.join(self.stubs, "systemctl"), SYSTEMCTL_STUB, executable=True)
+        for name in ("journalctl", "loginctl", "busctl", "fusermount", "mountpoint"):
+            self.write(os.path.join(self.stubs, name), "#!/bin/sh\nexit 0\n", executable=True)
+        self.events = os.path.join(self.root, "events.log")
+        self.unit_file = os.path.join(self.root, "unit.txt")
+        self.status_dir = os.path.join(self.runtime, "icloud-linux")
+        self.status = os.path.join(self.status_dir, "status.json")
+        self.env = {
+            "HOME": self.home,
+            "PATH": self.stubs + os.pathsep + os.environ.get("PATH", os.defpath),
+            "XDG_RUNTIME_DIR": self.runtime,
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
+            "LC_ALL": "C.UTF-8",
+            "FAKE_EVENTS": self.events,
+            "FAKE_UNIT_PROPERTIES": self.unit_file,
+        }
+
+    def write(self, path, text, executable=False, mode=None):
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        if executable:
+            os.chmod(path, 0o755)
+        if mode is not None:
+            os.chmod(path, mode)
+
+    def run_icloudctl(self, *args):
+        return subprocess.run(
+            [os.path.join(self.repo, "icloudctl"), *args], env=self.env, cwd=self.root,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            universal_newlines=True, timeout=60,
+        )
+
+    def write_status(self, pid=4242, mode=0o600, **changes):
+        os.makedirs(self.status_dir, mode=0o700, exist_ok=True)
+        data = {
+            "schema_version": 1, "pid": pid, "heartbeat_mono": time.monotonic(), "phase": "running",
+            "auth": {"state": "ok"}, "crawl": {"last": {"completed_at": time.time() - 240, "complete": True}},
+        }
+        data.update(changes)
+        self.write(self.status, json.dumps(data), mode=mode)
+        self.write(self.unit_file, "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\n"
+                   "MainPID=%d\nNRestarts=0\nExecMainStatus=0\nActiveEnterTimestampMonotonic=1\n" % pid)
+
+    def test_status_prints_the_summary_then_systemctl_and_keeps_its_exit_code(self):
+        self.write_status()
+        result = self.run_icloudctl("status")
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[:2], ["iCloud Drive: iCloud Drive is up to date",
+                                     "  Signed in \u00b7 last checked 4 min ago"], result.stdout)
+        self.assertIn("fake systemctl status output", result.stdout)
+        self.assertEqual(result.returncode, 3)
+        events = read_text(self.events)
+        self.assertIn("systemctl --user show icloud.service -p LoadState,ActiveState,SubState", events)
+        self.assertIn("systemctl --user --no-pager status icloud.service", events)
+
+    def test_status_without_a_status_file(self):
+        self.write_status()
+        os.unlink(self.status)
+        result = self.run_icloudctl("status")
+        self.assertTrue(result.stdout.startswith("iCloud Drive: iCloud Drive is running\n"), result.stdout)
+
+    def test_status_without_systemd_or_a_status_file(self):
+        self.env["FAKE_SHOW_FAILS"] = "1"
+        result = self.run_icloudctl("status")
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[:2], ["iCloud Drive: iCloud Drive status unavailable",
+                                     "  Couldn't ask systemd and no status file was found."], result.stdout)
+        self.assertNotIn("status_file", result.stdout)
+
+    def test_status_while_reauth_runs(self):
+        self.write_status()
+        # A live process that looks like 'bash .../icloudctl reauth'.
+        script = os.path.join(self.root, "icloudctl")
+        self.write(script, "import time\ntime.sleep(60)\n")
+        proc = subprocess.Popen([sys.executable, script, "reauth"], stdin=subprocess.DEVNULL)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        pid_file = os.path.join(self.status_dir, "reauth.pid")
+        self.write(pid_file, "%d\n" % proc.pid)
+        result = self.run_icloudctl("status")
+        self.assertTrue(result.stdout.startswith("iCloud Drive: Signing in"), result.stdout)
+        # The same pid file naming a process that isn't icloudctl is left over.
+        self.write(pid_file, "%d\n" % os.getpid())
+        result = self.run_icloudctl("status")
+        self.assertTrue(result.stdout.startswith("iCloud Drive: iCloud Drive is up to date"), result.stdout)
+
+    def test_doctor_reports_the_status_file(self):
+        result = self.run_icloudctl("doctor")
+        self.assertIn("NOTE: no status file at %s" % self.status, result.stdout)
+        self.write_status()
+        result = self.run_icloudctl("doctor")
+        self.assertRegex(result.stdout, r"OK: status file \(updated \d+s ago, mode 600, yours\): ")
+        os.chmod(self.status, 0o644)
+        self.assertIn("WARN: status file has mode 644, expected 600", self.run_icloudctl("doctor").stdout)
+
+    def test_uninstall_purge_removes_the_runtime_directory(self):
+        self.write_status()
+        os.makedirs(os.path.join(self.home, ".config", "systemd", "user"))
+        result = self.run_icloudctl("uninstall", "--purge")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(os.path.exists(self.status_dir))
+        self.assertTrue(os.path.isdir(self.runtime))
+
+    def test_uninstall_without_purge_keeps_it(self):
+        self.write_status()
+        self.run_icloudctl("uninstall")
+        self.assertTrue(os.path.exists(self.status))
+
+    def test_reauth_holds_a_pid_file_while_it_runs(self):
+        # The fake venv python runs the fake auth.py, which records the pid file.
+        python = os.path.join(self.repo, ".venv", "bin", "python")
+        self.write(python, "#!/bin/sh\nexec /bin/sh \"$@\"\n", executable=True)
+        self.write(os.path.join(self.repo, "auth.py"),
+                   'cat "$XDG_RUNTIME_DIR/icloud-linux/reauth.pid" >> "$FAKE_EVENTS"\n'
+                   'stat -c "mode %a" "$XDG_RUNTIME_DIR/icloud-linux" >> "$FAKE_EVENTS"\n')
+        config = os.path.join(self.home, ".config", "icloud-linux", "config.yaml")
+        os.makedirs(os.path.dirname(config))
+        self.write(config, "# unused\n")
+        result = self.run_icloudctl("reauth")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        lines = read_text(self.events).splitlines()
+        pid_lines = [line for line in lines if line.isdigit()]
+        self.assertEqual(len(pid_lines), 1, lines)
+        self.assertIn("mode 700", lines)
+        self.assertFalse(os.path.exists(os.path.join(self.status_dir, "reauth.pid")))
+
+
 if __name__ == "__main__":
     unittest.main()
