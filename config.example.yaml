@@ -19,7 +19,11 @@ conflict_mode: "copy"
 # Push local changes to iCloud every N seconds.
 upload_interval_seconds: 30
 
-# Refresh remote metadata from iCloud every N seconds.
+# Check the whole iCloud Drive for changes every N seconds. Each check sends
+# one request per 25 folders, so with many folders a longer interval (such as
+# 7200, two hours) is kinder to iCloud, which slows down or refuses clients that
+# ask too much. With revalidate_on_open, folders are also checked when opened.
+# After iCloud refused a check, the driver waits up to four times as long.
 remote_refresh_interval_seconds: 300
 
 # Number of warmup workers. The default keeps iCloud downloads serialized because
@@ -55,10 +59,32 @@ cookie_dir: "~/.config/icloud-linux/cookies"
 # true (default)  — background threads poll iCloud on upload_interval_seconds
 #                   and remote_refresh_interval_seconds schedules automatically.
 # false           — background threads are NOT started.  The driver mounts and
-#                   waits; run 'icloudctl sync' to pull the latest remote
-#                   changes on demand.  Good for low-churn libraries where
-#                   constant polling is wasteful.
+#                   waits; run 'icloudctl sync' to upload pending local
+#                   changes and then check iCloud for changes on demand.
+#                   Good for low-churn libraries where constant polling is
+#                   wasteful.
 auto_sync: true
+
+# Revalidate on open (opt-in).
+# false (default) — opening a file that is already cached serves the local copy;
+#                   remote edits arrive only via the periodic metadata crawl.
+# true            — opening a cached, unmodified file first lists its parent
+#                   folder in iCloud (one request), unless that was just listed. If
+#                   the remote version changed, the new version is downloaded before
+#                   the open completes. On any error or timeout the cached copy is
+#                   served as before, and if iCloud didn't answer, other files are
+#                   opened without this check for half a minute. Files with unsynced
+#                   local edits are never touched.
+#                   Opening a folder also re-lists it in the background, and
+#                   again about once a minute while it is in use. Opening
+#                   a folder waits up to two seconds for iCloud's answer; if
+#                   that takes longer, or many folders are opened in a row,
+#                   changes show up the next time the folder is read.
+revalidate_on_open: false
+# Skip re-checking the same file or folder if it was checked within this many seconds
+# (keeps file managers and thumbnailers from hammering iCloud). A folder that is
+# opened again is re-checked after at most 10 seconds.
+revalidate_ttl_seconds: 30
 
 # FUSE options
 fuse_options:

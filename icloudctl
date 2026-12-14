@@ -22,13 +22,33 @@ reject_control_chars() {
   fi
 }
 
+reject_credential_control_chars() {
+  local label="$1"
+  local value="$2"
+  reject_control_chars "$label" "$value"
+  # Tabs are fine inside a double-quoted YAML string; other control
+  # characters would leave config.yaml unparseable.
+  if [[ "${value//$'\t'/}" =~ [[:cntrl:]] ]]; then
+    echo "$label must not contain control characters"
+    exit 1
+  fi
+}
+
 systemd_quote_arg() {
   local value="$1"
   reject_control_chars "systemd argument" "$value"
   value=${value//\\/\\\\}
   value=${value//\"/\\\"}
   value=${value//%/%%}
+  value=${value//\$/\$\$}
   printf '"%s"' "$value"
+}
+
+# Unlike in arguments, systemd doesn't turn "$$" into "$" in the path of the program.
+systemd_quote_program() {
+  local quoted
+  quoted="$(systemd_quote_arg "$1")"
+  printf '%s' "${quoted//\$\$/\$}"
 }
 
 ensure_dirs() {
@@ -56,7 +76,7 @@ write_service() {
   local python_bin="$REPO_DIR/.venv/bin/python"
   local driver_py="$REPO_DIR/driver.py"
   local python_bin_q driver_py_q config_file_q mount_dir_q
-  python_bin_q="$(systemd_quote_arg "$python_bin")"
+  python_bin_q="$(systemd_quote_program "$python_bin")"
   driver_py_q="$(systemd_quote_arg "$driver_py")"
   config_file_q="$(systemd_quote_arg "$CONFIG_FILE")"
   mount_dir_q="$(systemd_quote_arg "$mount_dir")"
@@ -152,38 +172,132 @@ cmd_init() {
   echo "Next: ./icloudctl auth"
 }
 
+yaml_quote() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  printf '"%s"' "$value"
+}
+
+# Rewrite only the top-level username: and password: entries of config.yaml and
+# append any that are missing. Indented lines under a rewritten key continue its
+# old value (a block scalar, a value on the next line or a wrapped long value)
+# and are dropped, with any blank lines between them; blank lines after the old
+# value are kept. The values reach awk through the environment, never through
+# the program text. The result replaces the file atomically, with mode 0600.
+set_config_credentials() {
+  local username_yaml password_yaml target tmp
+  username_yaml="$(yaml_quote "$1")"
+  password_yaml="$(yaml_quote "$2")"
+  # Follow a symlinked config.yaml so mv replaces its target, not the link.
+  target="$(readlink -f "$CONFIG_FILE")"
+  if ! tmp="$(umask 077 && mktemp "$target.XXXXXX")"; then
+    echo "Could not create a temporary file next to $CONFIG_FILE; it was left unchanged."
+    exit 1
+  fi
+  # Remove the temp file if the update fails or is interrupted. The path is
+  # expanded now because local variables may be gone when the EXIT trap runs.
+  trap "rm -f $(printf '%q' "$tmp")" EXIT
+  if ! ICLOUD_USERNAME_YAML="$username_yaml" ICLOUD_PASSWORD_YAML="$password_yaml" awk '
+    skip && /^[ \t]*$/ { blanks = blanks $0 "\n"; next }
+    skip && /^[ \t]/ { blanks = ""; next }
+    skip { printf "%s", blanks; blanks = ""; skip = 0 }
+    /^username[ \t]*:/ { print "username: " ENVIRON["ICLOUD_USERNAME_YAML"]; seen_username = 1; skip = 1; next }
+    /^password[ \t]*:/ { print "password: " ENVIRON["ICLOUD_PASSWORD_YAML"]; seen_password = 1; skip = 1; next }
+    { print }
+    END {
+      printf "%s", blanks
+      if (!seen_username) print "username: " ENVIRON["ICLOUD_USERNAME_YAML"]
+      if (!seen_password) print "password: " ENVIRON["ICLOUD_PASSWORD_YAML"]
+    }' "$target" > "$tmp" || [[ ! -s "$tmp" ]] || ! mv -f "$tmp" "$target"; then
+    echo "Could not update $CONFIG_FILE; it was left unchanged."
+    exit 1
+  fi
+  trap - EXIT
+}
+
 cmd_configure() {
   ensure_dirs
-  create_config_if_missing
-  local email="${1:-}"
+  local email="${1:-}" password
   if [[ -z "$email" ]]; then
     read -r -p "Apple ID email: " email
   fi
-  read -r -s -p "Apple ID password (input hidden): " password
+  reject_credential_control_chars "Apple ID" "$email"
+  IFS= read -r -s -p "Apple ID password (input hidden): " password
   echo
-  cat > "$CONFIG_FILE" <<EOF
-username: "$email"
-password: "$password"
-cache_dir: "$CACHE_DIR"
-warmup_mode: "background"
-conflict_mode: "copy"
-upload_interval_seconds: 30
-remote_refresh_interval_seconds: 300
-warmup_workers: 1
-cookie_dir: "$CONFIG_DIR/cookies"
-fuse_options:
-  allow_other: false
-  ro: false
-  nonempty: true
-EOF
-  chmod 600 "$CONFIG_FILE"
-  echo "Wrote $CONFIG_FILE"
+  reject_credential_control_chars "Apple ID password" "$password"
+  if [[ -f "$CONFIG_FILE" ]]; then
+    set_config_credentials "$email" "$password"
+    echo "Updated Apple ID and password in $CONFIG_FILE; other settings were kept."
+  else
+    create_config_if_missing >/dev/null
+    set_config_credentials "$email" "$password"
+    echo "Created $CONFIG_FILE from config.example.yaml with your Apple ID and password."
+  fi
 }
 
 cmd_auth() {
   ensure_venv
   create_config_if_missing
   "$REPO_DIR/.venv/bin/python" "$REPO_DIR/auth.py" "$CONFIG_FILE" "$@"
+}
+
+# Runs from cmd_reauth's EXIT, HUP, INT and TERM traps, so it acts only once.
+reauth_restart_service() {
+  if [[ "${REAUTH_RESTART_PENDING:-0}" -ne 1 ]]; then
+    return 0
+  fi
+  REAUTH_RESTART_PENDING=0
+  if systemctl --user start icloud.service; then
+    echo "Started icloud.service again." || true
+    if [[ "${REAUTH_UNFINISHED:-0}" -eq 1 ]]; then
+      echo "Sign-in did not finish, so the service runs with the old session and may cause another 2FA prompt on your devices." || true
+      echo "Run './icloudctl reauth' again." || true
+    fi
+  else
+    echo "Could not start icloud.service; run './icloudctl start'." || true
+  fi
+}
+
+cmd_reauth() {
+  if [[ ! -x "$REPO_DIR/.venv/bin/python" || ! -f "$CONFIG_FILE" ]]; then
+    echo "Run ./icloudctl init first"
+    exit 1
+  fi
+  # The running service saves its session files after requests and could
+  # overwrite the new session, so it is stopped while you sign in.
+  # "activating" includes waiting to restart after a crash.
+  REAUTH_RESTART_PENDING=0
+  REAUTH_UNFINISHED=0
+  case "$(systemctl --user is-active icloud.service 2>/dev/null || true)" in
+    active|activating|reloading) REAUTH_RESTART_PENDING=1 ;;
+  esac
+  local was_running="$REAUTH_RESTART_PENDING"
+  trap reauth_restart_service EXIT
+  trap 'reauth_restart_service; exit 129' HUP
+  trap 'reauth_restart_service; exit 130' INT
+  trap 'reauth_restart_service; exit 143' TERM
+  if [[ "$was_running" -eq 1 ]]; then
+    echo "Stopping icloud.service while you sign in..."
+    if ! systemctl --user stop icloud.service; then
+      echo "Could not stop icloud.service; not signing in."
+      exit 1
+    fi
+  else
+    # Also cancels an automatic restart that may be about to begin.
+    systemctl --user stop icloud.service >/dev/null 2>&1 || true
+  fi
+  local status=0
+  # Stays 1 if auth.py fails or is interrupted.
+  REAUTH_UNFINISHED=1
+  "$REPO_DIR/.venv/bin/python" "$REPO_DIR/auth.py" "$CONFIG_FILE" "$@" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    REAUTH_UNFINISHED=0
+  fi
+  if [[ "$was_running" -ne 1 ]]; then
+    echo "icloud.service is not running; start it with './icloudctl start'."
+  fi
+  exit "$status"
 }
 
 cmd_start() { cleanup_mountpoint "${1:-}"; systemctl --user start icloud.service; systemctl --user --no-pager status icloud.service; }
@@ -206,8 +320,8 @@ cmd_refresh() {
     echo "icloud.service is not running. Start it with './icloudctl start' first."
     exit 1
   fi
-  systemctl --user kill --kill-whom=main --signal=SIGUSR1 icloud.service
-  echo "Requested remote metadata crawl. Watch progress with './icloudctl logs'."
+  systemctl --user kill --kill-who=main --signal=SIGUSR1 icloud.service
+  echo "Requested a sync: pending local changes upload first, then iCloud is checked for changes. Watch progress with './icloudctl logs'."
 }
 cmd_clear_cache() {
   local was_active=0
@@ -284,23 +398,26 @@ Usage: ./icloudctl <command> [args]
 Commands:
   quickstart [mount_dir]   One-command guided setup
   init [mount_dir]         Initialize venv/config/service files
-  configure [email]        Write config.yaml with credentials
+  configure [email]        Set the Apple ID and password in config.yaml
   auth [--force-sms] [--debug] [--accept-terms] [--trust-token TOKEN]
                            Run interactive 2FA bootstrap.
                            --force-sms bypasses push delivery (iOS 26 beta workaround)
                            --debug prints Apple's reported auth mode for diagnosis
                            --accept-terms accepts Apple's updated iCloud terms
+  reauth [auth options]    Sign in again with the service stopped: stops it,
+                           runs auth, then starts it again if it was running
   hydrate [--dry-run] [--verbose]
                            Block until all eligible files are downloaded locally.
                            Honors sync_paths and exclude_paths from config.
                            Use before copy tasks to ensure files are fully local.
   sync [--timeout SEC] [--quiet]
-                           Trigger an on-demand remote sync in the running driver
-                           (sends SIGUSR1, waits for completion).  Useful when
-                           auto_sync: false is set in config.yaml.
+                           Upload pending local changes, then check iCloud for
+                           changes, and wait for the result (sends SIGUSR1).
+                           Useful when auto_sync: false is set in config.yaml.
   clear-cache              Remove local mirror/state and rebuild on next start
   start|stop|restart       Service control
-  refresh                  Trigger a remote metadata crawl now
+  refresh                  Upload pending local changes, then check iCloud for
+                           changes; returns immediately without waiting
   status                   Show service status
   logs                     Tail service logs
   doctor                   Check local setup health
@@ -316,6 +433,7 @@ main() {
     init) cmd_init "$@" ;;
     configure) cmd_configure "$@" ;;
     auth) cmd_auth "$@" ;;
+    reauth) cmd_reauth "$@" ;;
     hydrate) cmd_hydrate "$@" ;;
     sync) cmd_sync "$@" ;;
     clear-cache) cmd_clear_cache ;;

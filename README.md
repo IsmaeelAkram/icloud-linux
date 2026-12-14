@@ -22,7 +22,7 @@ There are three main pieces:
 
 - Metadata crawl: the first run scans your iCloud Drive and builds a local index.
 - Hydration: file contents are downloaded into the local cache — either on demand when a file is opened (lazy mode) or proactively in the background (background mode).
-- Sync engine: local edits upload and remote changes are refreshed either automatically on a timer or on demand via `icloudctl sync`.
+- Sync engine: local edits upload and remote changes are refreshed either automatically on a timer or on demand via `icloudctl sync`, which uploads pending local changes and then checks iCloud for changes.
 
 Important behavior:
 
@@ -30,8 +30,9 @@ Important behavior:
 - Restarts reuse the existing cache instead of starting from zero.
 - If you open a file before it has finished hydrating, that file is downloaded first and then served locally.
 - Failed warmup downloads are retried automatically with backoff.
+- If a file or folder is deleted in iCloud while it has local changes that have not been uploaded yet, those changes are kept and uploaded. A deleted folder is created again to hold them; anything in it without local changes is removed.
 - If a path changed both locally and remotely, the local version is preserved as a conflict copy instead of being silently overwritten.
-- With `auto_sync: false`, the driver starts and mounts immediately without spawning background polling threads. Run `icloudctl sync` when you want a fresh pull from iCloud.
+- With `auto_sync: false`, the driver starts and mounts immediately without spawning background polling threads. Run `icloudctl sync` when you want to upload your local changes and then pull the latest changes from iCloud.
 
 ## Who This Is For
 
@@ -109,14 +110,15 @@ So this project uses:
 If Apple expires your session, run:
 
 ```bash
-./icloudctl auth
-./icloudctl restart
+./icloudctl reauth
 ```
+
+`reauth` stops the service while you sign in, so the running service cannot overwrite the new session with its old one, and starts it again afterwards if it was running. It takes the same options as `auth`.
 
 If Apple reports that updated terms of service must be accepted, run:
 
 ```bash
-./icloudctl auth --accept-terms
+./icloudctl reauth --accept-terms
 ```
 
 ### iOS 26 Beta 2FA Workaround
@@ -133,12 +135,15 @@ Use `--debug` to see Apple's reported auth mode and diagnose delivery issues:
 ./icloudctl auth --debug
 ```
 
+Once the service is set up, pass these flags to `./icloudctl reauth` instead, for example `./icloudctl reauth --force-sms`, so the service is stopped while you sign in.
+
 ## Everyday Commands
 
 ```bash
 ./icloudctl start
 ./icloudctl stop
 ./icloudctl restart
+./icloudctl reauth
 ./icloudctl refresh
 ./icloudctl status
 ./icloudctl logs
@@ -154,12 +159,13 @@ What they do:
 - `start`: starts the background user service
 - `stop`: stops the service and unmounts the folder
 - `restart`: restarts the service cleanly
-- `refresh`: asks the running service to crawl remote iCloud Drive metadata now
+- `refresh`: asks the running service to upload pending local changes and then check iCloud for changes, and returns immediately
 - `status`: shows whether the service is running
+- `reauth`: signs in again (same options as `auth`) with the service stopped, then starts the service again if it was running
 - `logs`: tails the service logs
 - `doctor`: checks common setup issues
 - `hydrate`: blocks until all eligible files (per `sync_paths` / `exclude_paths`) are fully downloaded locally. Use this before copying files to ensure nothing triggers a mid-copy download. `--dry-run` shows what would be downloaded without actually downloading.
-- `sync`: triggers an on-demand remote metadata sync in the running driver (sends SIGUSR1, waits for completion). Useful when `auto_sync: false` is set.
+- `sync`: uploads pending local changes, then checks iCloud for changes, and waits for the result (sends SIGUSR1 to the running driver). If something failed it prints the reason (for example `not signed in`, or how many folders in iCloud could not be listed) and exits non-zero. Useful when `auto_sync: false` is set.
 - `clear-cache`: deletes the local mirror and sync database, then rebuilds them on next start
 - `uninstall`: removes the generated user service
 
@@ -176,7 +182,7 @@ On later runs:
 
 - it reuses the cache stored on disk
 - if `auto_sync: true`, it refreshes remote metadata and uploads local changes on a timer
-- if `auto_sync: false`, it mounts immediately with no background polling; run `icloudctl sync` on demand
+- if `auto_sync: false`, it mounts immediately with no background polling; run `icloudctl sync` on demand to upload local changes and then check iCloud for changes
 
 ## Controlling the Synchronization Boundary
 
@@ -213,7 +219,13 @@ With this config:
 - `/Downloads/Large Archive/*` → stubs only; mutations rejected
 - Everything else on iCloud → stubs only; mutations rejected
 
-For a rename or move, both the source and destination must be permitted.
+A stub shows a file's name, size and date. Opening one fails with `EACCES`,
+since its contents are never downloaded. Folders outside `sync_paths` are not
+checked for changes either: they keep showing what was in them when they last
+were.
+
+For a rename or move, both the source and destination must be permitted. A
+folder that has something excluded in it can't be renamed, moved or trashed.
 When you're ready to synchronize an excluded folder, remove it from
 `exclude_paths` and restart the service.
 
@@ -221,12 +233,12 @@ When you're ready to synchronize an excluded folder, remove it from
 
 **`auto_sync: true`** (default) — background threads poll iCloud on the configured `upload_interval_seconds` and `remote_refresh_interval_seconds` schedules. Good for setups where files change frequently.
 
-**`auto_sync: false`** — no polling threads start. The driver mounts and waits. Use `icloudctl sync` to pull the latest remote changes when you need them. Good for low-churn libraries where constant polling is wasteful and you want predictable resource usage.
+**`auto_sync: false`** — no polling threads start. The driver mounts and waits, and local changes stay queued until you sync. Use `icloudctl sync` when you need to: it uploads pending local changes and then pulls the latest remote changes. Good for low-churn libraries where constant polling is wasteful and you want predictable resource usage.
 
 When `auto_sync: false`, the recommended workflow is:
 
 ```bash
-icloudctl sync          # pull latest metadata from iCloud
+icloudctl sync          # upload local changes, then pull latest metadata from iCloud
 icloudctl hydrate       # download file contents for all eligible paths
 # now copy from mirror: ~/.cache/icloud-linux/mirror/Downloads/
 ```
@@ -240,6 +252,31 @@ cp -r ~/.cache/icloud-linux/mirror/Downloads/ ~/Desktop/intake/
 ```
 
 The mirror is a plain directory on disk — reads are instant, no network involved. Copying from the FUSE mount works too but may trigger downloads for any files not yet hydrated.
+
+## Editing Files
+
+Saving a file uploads it as a new version of the same iCloud file. iCloud keeps the old version until the new one has arrived, so a failed upload loses nothing. This also holds for programs that save by writing a temporary file and renaming it over the original.
+
+A file is uploaded once the program that writes it has closed it or has not written to it for a minute. While it is being written for longer than that, for example by a large copy, it is uploaded every 10 minutes.
+
+If iCloud refuses a change, for example because the storage is full, it is sent again in the next upload pass, and then after 1, 2, 4 and so on up to 60 minutes. When iCloud answers that there were too many requests, uploads pause, or background downloads if it was one of those, for a minute at first and for up to half an hour if that goes on. What was refused that way, or ended with a network error, is sent again after everything else. `icloudctl sync` sends everything at once.
+
+If the file was changed on another device since the last check, both versions are kept: yours gets `.local-conflict-<time>` added to its name. That also holds if two computers with this driver save it at the same moment. If a file or folder was renamed or moved on both, the name and place that it got here are kept.
+
+If another device has used a name that you give to a file here, and that wasn't noticed yet, iCloud adds a number to the name of yours (`report 2.pdf`). The next check gives it that name here too, and adds the other file.
+
+## Deleting Files And The Trash
+
+Deletes made through the mount (`rm`, Shift+Delete, or "Move to Trash" in a file manager) are sent to iCloud Drive's **Recently Deleted**, the same place deletes from a Mac or iCloud.com go. They can be recovered there for about 30 days. What another device has added to a folder goes there with it, also if that wasn't noticed here yet. If a folder's name was used again before its delete was sent, for example by a folder you moved some of its contents to, you may find it there as `name (replaced <date>)`.
+
+File managers such as GNOME Files, Dolphin and Thunar keep their trash in a `.Trash-<uid>` (or `.Trash`) folder at the top of the mount. That folder is **local-only**:
+
+- It is never uploaded, and a `.Trash-*` folder in iCloud Drive is ignored.
+- Moving a file to the trash deletes it from iCloud Drive (into Recently Deleted) and keeps a copy in the local trash, so "Restore" in the file manager works as usual. A restored file is uploaded again as a new file.
+- You can undo a delete at any time, even while it is still being sent to iCloud. In that case iCloud has already moved its copy to Recently Deleted, and yours is uploaded again as a new file.
+- Emptying the trash only frees local disk space; it causes no network traffic.
+- If a file had not been downloaded yet, it is downloaded before it is moved to the trash, so the local copy is complete.
+- The local trash is per machine and is removed by `icloudctl clear-cache`. Recently Deleted in iCloud still has the files.
 
 ## Local Cache And Sync State
 
@@ -262,8 +299,8 @@ This repo is not just a read-only mount and it is not only a foreground download
 The sync engine:
 
 - tracks local dirty files and directories
-- uploads local changes (when `auto_sync: true` or on `icloudctl sync`)
-- refreshes remote metadata (when `auto_sync: true` or on `icloudctl sync`)
+- uploads local changes (on a timer when `auto_sync: true`, and first on every `icloudctl sync`)
+- refreshes remote metadata (on a timer when `auto_sync: true`, and after the uploads on every `icloudctl sync`)
 - hydrates missing file contents on demand or in the background
 - preserves local conflict copies when local and remote diverge
 
@@ -283,21 +320,33 @@ Run:
 
 ### Authentication expired
 
-Run:
+When Apple ends the web session, the log shows one warning like this:
+
+```text
+iCloud session expired (Authentication required for Account. (421) during download /Documents/report.pdf): downloads and uploads are paused until it is valid again. Run './icloudctl reauth'.
+```
+
+Files that are already downloaded stay readable. Run:
 
 ```bash
-./icloudctl auth
-./icloudctl restart
+./icloudctl reauth
 ```
+
+Downloads and uploads also resume by themselves if a later request to iCloud succeeds; with `auto_sync: true` the scheduled refresh keeps checking. With `auto_sync: false` nothing checks on a timer, so they resume after a successful open of a file that isn't downloaded yet, `icloudctl sync`, or a restart.
 
 ### Service starts but auth fails silently (unauthenticated mode)
 
-When running under systemd (no TTY), a failed auth parks the service in unauthenticated mode instead of crashing — this prevents the service from crash-looping and triggering Apple's account lockout. You will see `UNAUTHENTICATED mode` in the logs. Fix by running:
+When running under systemd (no TTY), a failed auth parks the service in unauthenticated mode instead of crashing — this prevents the service from crash-looping and triggering Apple's account lockout. Files that are already downloaded stay readable. You will see `UNAUTHENTICATED mode` in the logs, followed by the reason and the fix:
 
-```bash
-./icloudctl auth
-./icloudctl restart
-```
+- couldn't reach iCloud at startup: run `./icloudctl restart` once the network is back
+- Apple's iCloud terms changed: run `./icloudctl reauth --accept-terms`
+- the Apple Account is locked: unlock it at iforgot.apple.com, then run `./icloudctl reauth`
+- Apple did not accept the Apple ID or password: correct `username` or `password` in `~/.config/icloud-linux/config.yaml` if needed, then run `./icloudctl reauth`. A failure of Apple's sign-in service can look the same; the `Failed to connect to iCloud` error just before says what Apple returned.
+- Apple's servers returned an error: try `./icloudctl restart` later
+- this program's files are missing or changed: run `./icloudctl restart`; if the checkout was moved, run `./icloudctl init` from its new location first
+- anything else: see the `Failed to connect to iCloud` error just before; if it persists, run `./icloudctl reauth`
+
+At boot the service often starts before the network is up, so it keeps trying to reach iCloud for up to 2 minutes (logging `Can't reach iCloud yet`) before it gives up and mounts the files that are already downloaded, read-only. Until then nothing is mounted, so the folder is empty. Don't save anything in it yet: that would be hidden once iCloud Drive is mounted over it.
 
 ### I want to rebuild everything locally
 
@@ -333,9 +382,15 @@ Normal activity with `auto_sync: false` will show the reconcile pass at startup 
 
 This reports how many files are already local vs need downloading, without downloading anything.
 
+### The logs say "Remote crawl incomplete"
+
+Some folders could not be listed during a remote refresh, for example because of a network error or a timeout. Changes found in the folders that were listed are still applied, but remote deletions are skipped until a refresh lists every folder, so a failed listing never removes files from the local cache. If the failure was temporary, nothing needs to be done: the next complete refresh applies any deletions that were held back. `icloudctl sync` reports such a refresh as a failure and says how many folders could not be listed.
+
+If the warning appears on every refresh, a folder fails to list every time. The `Failed to enumerate` or `Timed out enumerating` lines name it, and so does the `Remote metadata crawl incomplete` line. Until that folder can be listed, files deleted on other devices stay in the local cache. Folders under `exclude_paths` are still listed, so an excluded folder can cause this too.
+
 ## Notes
 
 - Warmup downloads are intentionally conservative because iCloud file downloads are sensitive to aggressive parallelism.
 - The generated systemd unit is created by `./icloudctl`; the repo does not rely on checked-in service files anymore.
 - This project currently targets a user-level systemd service, not a system-wide root service.
-- When `auto_sync: false`, the SIGUSR1 signal triggers a one-shot sync in the background; `icloudctl sync` handles sending that signal and waiting for completion.
+- SIGUSR1 makes the running driver upload pending local changes and then check iCloud for changes, whatever `auto_sync` is set to. `icloudctl sync` sends that signal and waits for the result; `icloudctl refresh` sends it and returns immediately.

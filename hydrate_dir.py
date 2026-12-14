@@ -54,13 +54,13 @@ db.row_factory = sqlite3.Row
 cur = db.cursor()
 
 rows = cur.execute("""
-    SELECT path, remote_docwsid, remote_zone, size, mtime
+    SELECT path, remote_docwsid, remote_zone, mtime
     FROM   entries
-    WHERE  (path = ? OR path LIKE ?)
+    WHERE  (path = ? OR substr(path, 1, length(?)) = ?)
       AND  type='file' AND hydrated=0 AND tombstone=0
       AND  remote_docwsid IS NOT NULL
     ORDER  BY size ASC
-""", (TARGET, TARGET + "/%")).fetchall()
+""", (TARGET, TARGET + "/", TARGET + "/")).fetchall()
 
 total = len(rows)
 log.info("%d unhydrated files to download", total)
@@ -90,30 +90,21 @@ def mark_hydrated(path, data):
     db.commit()
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
-ok = failed = skipped = 0
+ok = failed = 0
 t0 = time.time()
 
 for i, row in enumerate(rows, 1):
     path      = row["path"]
     docwsid   = row["remote_docwsid"]
     zone      = row["remote_zone"] or "com.apple.CloudDocs"
-    size      = row["size"] or 0
     mtime     = row["mtime"]
     dest      = os.path.join(MIRROR_ROOT, path.lstrip("/"))
-
-    # Already fully on disk - just mark hydrated
-    if os.path.exists(dest) and os.path.getsize(dest) == size and size > 80:
-        data = open(dest, "rb").read()
-        mark_hydrated(path, data)
-        skipped += 1
-        if i % 100 == 0 or i == total:
-            log.info("[%d/%d] already-ok (skipped dl): %s", i, total, os.path.basename(path))
-        continue
 
     for attempt in range(1, 4):
         try:
             resp    = api.drive.get_file(docwsid, zone=zone, stream=True)
-            content = resp.raw.read()
+            # Not resp.raw: pyicloud has read the body of JSON files already.
+            content = b"".join(resp.iter_content(1024 * 1024))
             write_atomic(dest, content, mtime)
             mark_hydrated(path, content)
             ok += 1
@@ -124,7 +115,7 @@ for i, row in enumerate(rows, 1):
                      i, total, os.path.basename(path), len(content), rate*60, eta)
             break
         except KeyboardInterrupt:
-            log.info("Interrupted. ok=%d failed=%d skipped=%d", ok, failed, skipped)
+            log.info("Interrupted. ok=%d failed=%d", ok, failed)
             db.close(); sys.exit(1)
         except Exception as exc:
             log.warning("[%d/%d] attempt %d failed for %s: %s", i, total, attempt, path, exc)
@@ -135,5 +126,5 @@ for i, row in enumerate(rows, 1):
                 failed += 1
 
 db.close()
-log.info("Done in %.0fs — downloaded=%d already-ok=%d failed=%d",
-         time.time()-t0, ok, skipped, failed)
+log.info("Done in %.0fs — downloaded=%d failed=%d",
+         time.time()-t0, ok, failed)
