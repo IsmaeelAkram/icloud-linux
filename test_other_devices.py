@@ -15,8 +15,8 @@ THEIRS = test_concurrent_changes.THEIRS
 class OtherDeviceTestCase(test_concurrent_changes.ConcurrencyTestCase):
     def move_on_icloud(self, path, new_path):
         folder, name = os.path.split(new_path)
-        item = self.cloud.items[self.cloud.find(path)]
-        item.update(parent=self.cloud.find(folder), name=name, structure=item["structure"] + 1)
+        renamed = {"name": name} if name != os.path.basename(path) else {}
+        self.cloud.change(path, parent=self.cloud.find(folder), **renamed)
 
 
 class RenamedFolderTests(OtherDeviceTestCase):
@@ -261,9 +261,10 @@ class FolderThatCannotBeListedTests(OtherDeviceTestCase):
         post, asked = type(self.cloud).post, []
 
         def fail(url, json=None, **kwargs):
-            if isinstance(json, list):
-                asked.append(len(json))
-                if self.bad in [item["drivewsid"] for item in json]:
+            about = json["items"] if "retrieveItemDetails" in url and isinstance(json, dict) else json
+            if isinstance(about, list):
+                asked.append(len(about))
+                if self.bad in [item["drivewsid"] for item in about]:
                     raise failure
             return post(self.cloud, url, json=json, **kwargs)
 
@@ -448,7 +449,93 @@ class DeletedFolderWithChangesTests(OtherDeviceTestCase):
             self.move_on_icloud("/A/x", "/A/x-final")
             self.change_on_icloud("/A/x-final")
             self.write("/x", b"mine")
-            self.assert_contents(b"mine", *new)
+            self.assert_contents(b"mine", THEIRS, *new)
+
+
+class RenamedOnICloudTests(OtherDeviceTestCase):
+    """To iCloud, a renamed file is a new version. Only its size and time say that its contents are the same."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/a", "/D/")
+        self.downloads = patch.object(self.cloud, "get_file", wraps=self.cloud.get_file).start()
+        self.addCleanup(patch.stopall)
+
+    def test_not_changed_here(self):
+        for new in ("/b", "/D/c", "/d"):
+            self.move_on_icloud(next(path for path, body in self.cloud.tree().items() if body), new)
+            self.assert_everywhere({"/D": None, new: b"/a"})
+        self.downloads.assert_not_called()
+
+    def test_changed_here(self):
+        for sync_first in (False, True):
+            with self.subTest(sync_first=sync_first):
+                self.write("/a", b"mine")
+                self.move_on_icloud("/a", "/b")
+                if sync_first:
+                    self.engine.sync_dirty_entries()
+                self.crawl()
+                self.assert_everywhere({"/D": None, "/b": b"mine"})
+                self.rename("/b", "/a")
+                self.settle()
+        self.downloads.assert_not_called()
+
+    def test_moved_here(self):
+        self.rename("/a", "/D/a")
+        self.move_on_icloud("/a", "/b")
+        self.settle()
+        self.assertEqual([body for body in self.cloud.tree().values() if body], [b"/a"])
+
+    def test_deleted_here(self):
+        for check_first in (False, True):
+            with self.subTest(check_first=check_first):
+                self.remove("/a")
+                self.move_on_icloud("/a", "/b")
+                if check_first:
+                    self.crawl()
+                self.engine.sync_dirty_entries()
+                self.assertEqual(self.cloud.tree(), {"/D": None})
+                self.assert_everywhere({"/D": None})
+                self.have("/a")
+        self.downloads.reset_mock()
+
+    def test_changed_too(self):
+        for path, new, body in (("/a", "/b", THEIRS), ("/b", "/c", THEIRS[::-1])):
+            self.change_on_icloud(path, body)
+            self.move_on_icloud(path, new)
+            self.assert_everywhere({"/D": None, new: body})
+
+    def test_changed_before_this_computer_renames_it(self):
+        """Then the version that the rename makes isn't the one that is here."""
+        self.rename("/a", "/b")
+        rename = self.cloud.rename_items
+
+        def change_first(*args):
+            self.change_on_icloud("/a")
+            return rename(*args)
+
+        with patch.object(self.cloud, "rename_items", change_first), \
+                patch.object(self.engine, "_send_contents", Mock(side_effect=RuntimeError("500"))):
+            self.engine.sync_dirty_entries()
+        self.assert_everywhere({"/D": None, "/b": THEIRS})
+
+    def test_renamed_while_it_is_downloaded(self):
+        self.change_on_icloud("/a")
+        self.crawl_without_downloads()
+        get_file = type(self.cloud).get_file
+
+        def rename_first(*args, **kwargs):
+            self.move_on_icloud("/a", "/b")
+            self.crawl_without_downloads()
+            return get_file(self.cloud, *args, **kwargs)
+
+        with patch.object(self.cloud, "get_file", side_effect=rename_first) as get_file_again:
+            self.engine.ensure_local_file("/a")
+        get_file_again.assert_called_once()
+        self.assertEqual(self.local()["/b"], THEIRS)
+
+    def crawl_without_downloads(self):
+        self.engine._apply_remote_snapshot(self.engine._crawl_remote_snapshot(), crawl_started_at=int(time.time()) + 60)
 
 
 class DeletedFileTests(OtherDeviceTestCase):
@@ -605,7 +692,7 @@ class BothChangedTests(OtherDeviceTestCase):
         """That changes the etag too, but not the half of it for the contents."""
         for sync in self.each_order():
             for path in ("/a", "/b"):
-                self.cloud.items[self.cloud.find(path)]["structure"] += 1
+                self.cloud.change(path)
             self.write("/a", b"mine")
             self.rename("/b", "/c")
             sync()

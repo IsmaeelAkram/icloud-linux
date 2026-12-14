@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import test_moves_and_deletes
 from driver import TRASH_PARENT_ID, LocalMirror, SyncState
+from pyicloud.exceptions import PyiCloudAPIResponseException
 
 
 class PlaceholderTestCase(test_moves_and_deletes.CloudTestCase):
@@ -25,8 +26,7 @@ class PlaceholderTestCase(test_moves_and_deletes.CloudTestCase):
         return self.engine._apply_remote_snapshot(snapshot)
 
     def change_on_icloud(self, path, body=b"theirs, and longer", **changes):
-        item = self.cloud.items[self.cloud.find(path)]
-        item.update(body=body, content=item["content"] + 1, **changes)
+        self.cloud.change(path, body=body, **changes)
 
     def read(self, path):
         opened = self.fs.open(path, os.O_RDONLY)
@@ -44,6 +44,19 @@ class ReadingTests(PlaceholderTestCase):
         self.assertEqual(self.fs.read("/c", 100, 0), b"/a")
         self.assertEqual(self.read("/b"), b"/b")
         self.assert_everywhere({"/b": b"/b", "/c": b"/a"})
+
+    def test_emptied_on_icloud(self):
+        """iCloud doesn't send the contents of an empty file, and pyicloud asks for something else that it refuses."""
+        self.have("/a")
+        self.change_on_icloud("/a", b"")
+        self.engine.revalidate_on_open = True
+        self.engine.revalidate_ttl_seconds = 0
+        self.assertEqual(self.read("/a"), b"")
+        self.engine._note_api_error(PyiCloudAPIResponseException("expired", 421), "test")
+        self.state.upsert_entry({**self.state.get_entry("/a"), "hydrated": False})
+        self.engine.ensure_local_file("/a")
+        self.assertIsNotNone(self.engine.auth_expired_since)  # Nothing was asked, so that proves nothing.
+        self.assertEqual(self.state.get_entry("/a")["size"], 0)
 
     def test_open_fails_if_a_renamed_file_cannot_be_downloaded(self):
         self.have_placeholders("/a")
@@ -188,7 +201,7 @@ class ChangedElsewhereTests(PlaceholderTestCase):
     def test_renamed_here_and_deleted_on_icloud(self):
         self.have_placeholders("/a")
         self.rename("/a", "/b")
-        self.cloud.items[self.cloud.find("/a")]["parent"] = TRASH_PARENT_ID
+        self.cloud.change("/a", parent=TRASH_PARENT_ID)
         applied = self.check()
         self.assertEqual((applied["removed"], applied["detached"]), (1, 0))
         self.assert_everywhere({})
@@ -199,7 +212,7 @@ class ChangedElsewhereTests(PlaceholderTestCase):
         self.rename("/a", "/b")
         self.fs.utime("/t", (1, 1))
         self.cloud.add("/b", b"other")
-        self.cloud.items[self.cloud.find("/t")]["parent"] = TRASH_PARENT_ID
+        self.cloud.change("/t", parent=TRASH_PARENT_ID)
         self.cloud.add("/t", b"replaced")
         self.check()
         self.assertEqual(self.read("/b"), b"other")
@@ -216,7 +229,7 @@ class ChangedElsewhereTests(PlaceholderTestCase):
         self.have_placeholders("/A/there", "/moved")
         self.rename("/A", "/B")
         self.rename("/moved", "/B/moved")
-        self.cloud.items[self.cloud.find("/A")]["name"] = "C"
+        self.cloud.change("/A", name="C")
         self.check()
         for _ in range(2):
             self.engine.sync_dirty_entries()
@@ -251,7 +264,7 @@ class OldTrashTests(PlaceholderTestCase):
         self.mirror.rename_path(path, name)
         self.state.rename_tree(path, name)
         if sent:
-            self.cloud.items[self.cloud.find(path)]["parent"] = self.old_trash
+            self.cloud.change(path, parent=self.old_trash)
             self.state.rename_tree(name, name, root_dirty=False)
             for entry in self.state._fetch_subtree(name):
                 self.state.upsert_entry({**entry, "dirty": False, "synced_path": entry["path"]})

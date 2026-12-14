@@ -353,9 +353,9 @@ class UploadSessionTests(SessionTestCase):
 
     def test_expired_session_during_upload_sets_flag(self):
         self.add_entry("/docs/a.txt", dirty=True, remote_drivewsid=None)
-        parent = Mock()
+        parent = Mock(data={"zone": "zone"})
         parent.get_children.return_value = []
-        self.engine._upload = Mock(side_effect=session_expired_error())
+        self.engine._send_contents = Mock(side_effect=session_expired_error())
         self.engine._ensure_remote_parent = Mock(return_value=parent)
         self.engine.ensure_local_file = Mock()
 
@@ -391,14 +391,14 @@ class UploadSessionTests(SessionTestCase):
     def test_expired_session_while_uploading_stops_the_pass(self):
         for name in ("a", "b", "c"):
             self.add_entry(f"/{name}.txt", dirty=True, remote_drivewsid=None)
-        parent = Mock()
+        parent = Mock(data={"zone": "zone"})
         parent.get_children.return_value = []
-        self.engine._upload = Mock(side_effect=session_expired_error())
+        self.engine._send_contents = Mock(side_effect=session_expired_error())
         self.engine._ensure_remote_parent = Mock(return_value=parent)
 
         self.engine.sync_dirty_entries()
 
-        self.engine._upload.assert_called_once()
+        self.engine._send_contents.assert_called_once()
         self.logger.error.assert_called_once()
         self.assertEqual(len(self.state.list_dirty_entries()), 3)
 
@@ -407,9 +407,11 @@ class UploadSessionTests(SessionTestCase):
         _, done = self.watch_warmup_resume()
         self.add_entry("/docs", "folder")
         self.add_entry("/docs/a.txt", dirty=True, remote_drivewsid=None)
-        self.engine._ensure_remote_parent = Mock(return_value=Mock(get_children=Mock(return_value=[])))
-        self.engine._refresh_child_meta = Mock(return_value={"remote_drivewsid": "file-1"})
-        self.engine._upload = Mock()
+        self.engine._ensure_remote_parent = Mock(
+            return_value=Mock(data={"zone": "zone"}, get_children=Mock(return_value=[]))
+        )
+        self.engine._send_contents = Mock(return_value=("doc", {}))
+        self.engine._commit = Mock(return_value={"remote_drivewsid": "file-1"})
 
         self.engine._sync_file(self.state.get_entry("/docs/a.txt"))
 

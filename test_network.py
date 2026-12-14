@@ -131,6 +131,53 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(bodies[0], bodies[1])
 
 
+class RetryTests(unittest.TestCase):
+    """iCloud now and then answers a request with 503 and RETRY, which has nothing to do with how many there were."""
+
+    def send(self, *answers):
+        """Upload something, with these answers as (status, text); return the last one, the bodies sent and the waits."""
+        answers, bodies = list(answers), []
+
+        def send(_adapter, request, **_kwargs):
+            bodies.append(request.body.read())
+            response = requests.Response()
+            response.status_code, text = answers.pop(0)
+            response.url, response.request, response.raw = request.url, request, io.BytesIO(text.encode())
+            return response
+
+        session = requests.Session()
+        session.trust_env = False
+        session.mount("http://", ICloudAdapter())
+        with patch("requests.adapters.HTTPAdapter.send", send), patch("driver.time.sleep") as sleep:
+            response = session.post("http://icloud.invalid/", files={"a": ("a", b"contents")})
+        return response, bodies, [call.args[0] for call in sleep.call_args_list]
+
+    @staticmethod
+    def hiccup(seconds=1):
+        return 503, '{"errorReason": "RETRY", "errors": [{"retryAfterSeconds": %s, "errorCode": "RETRY"}]}' % seconds
+
+    def test_sent_again(self):
+        response, bodies, waits = self.send(self.hiccup(), self.hiccup(3), (200, "done"))
+        self.assertEqual((response.status_code, response.text), (200, "done"))
+        self.assertEqual(waits, [1, 3])
+        self.assertIn(b"contents", bodies[0])
+        self.assertEqual(bodies, [bodies[0]] * 3)
+
+    def test_not_forever(self):
+        response, bodies, _waits = self.send(*[self.hiccup()] * 3)
+        self.assertEqual((response.status_code, response.json()["errorReason"], len(bodies)), (503, "RETRY", 3))
+
+    def test_throttled(self):
+        for answer in (
+            (503, "<html>busy</html>"), (503, '{"errorReason": "THROTTLED"}'), (503, "[]"), (429, self.hiccup()[1]),
+            self.hiccup(600), self.hiccup("null"), (503, '{"errorReason": "RETRY", "errors": null}'),
+        ):
+            with self.subTest(answer=answer):
+                response, bodies, waits = self.send(answer)
+                self.assertEqual((response.status_code, response.text), answer)
+                self.assertEqual((len(bodies), waits), (1, []))
+
+
 class TimeoutTests(unittest.TestCase):
     """Which timeout a request gets, and what happens after it could not connect."""
 

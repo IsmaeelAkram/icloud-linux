@@ -47,7 +47,7 @@ class ConcurrencyTestCase(test_placeholders.PlaceholderTestCase):
         self.assertFalse(self.threads[0].is_alive())
 
     def delete_on_icloud(self, path):
-        self.cloud.items[self.cloud.find(path)]["parent"] = TRASH_PARENT_ID
+        self.cloud.change(path, parent=TRASH_PARENT_ID)
 
     def settle(self):
         self.engine.writing.clear()  # The programs have closed their files.
@@ -124,7 +124,7 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
         for path in ("/A/x", "/B/x"):
             self.assertEqual(self.fs.write(path, b"mine, ", 0), 6)
         for old, new in (("/A", "C"), ("/B", "A")):
-            self.cloud.items[self.cloud.find(old)]["name"] = new
+            self.cloud.change(old, name=new)
         self.cloud.add("/B", b"a file now")
         self.check()
         for path in ("/A/x", "/B/x"):
@@ -234,34 +234,36 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
 
     def test_saved_here_and_changed_and_renamed_on_icloud_during_an_upload(self):
         self.write("/a", b"first")
-        upload = self.engine._upload
+        commit = self.engine._commit
 
         def save_again(*args):
-            upload(*args)
+            meta = commit(*args)
             self.write("/a", b"second")
+            return meta
 
         def check():
             self.change_on_icloud("/a", name="c")
             self.check()
 
-        self.engine._upload = save_again
+        self.engine._commit = save_again
         self.meanwhile(self.state, "note_sent", check)
         self.engine.sync_dirty_entries()
         self.finish()
-        self.engine._upload = upload
+        self.engine._commit = commit
         self.assert_contents(b"second", THEIRS)
 
     def test_renamed_and_created_again_during_an_upload(self):
         self.write("/a", b"first")
-        upload = self.engine._upload
+        commit = self.engine._commit
 
         def replace(*args):
-            self.engine._upload = upload
-            upload(*args)
+            self.engine._commit = commit
+            meta = commit(*args)
             self.rename("/a", "/a~")
             self.write("/a", b"second")
+            return meta
 
-        self.engine._upload = replace
+        self.engine._commit = replace
         self.engine.sync_dirty_entries()
         ids = [entry["remote_drivewsid"] for entry in self.state.list_entries() if entry["remote_drivewsid"]]
         self.assertEqual(ids, sorted(set(ids)), "two entries for one iCloud file")
@@ -370,7 +372,7 @@ class ChangedOnICloudDuringAnUploadTests(ConcurrencyTestCase):
         self.assert_contents(b"mine")
 
     def test_renamed(self):
-        self.upload_while(lambda: self.cloud.items[self.cloud.find("/a")].update(name="b", structure=5))
+        self.upload_while(lambda: self.cloud.change("/a", name="b"))
         self.settle()
         self.assertEqual(self.cloud.tree(), {"/b": b"mine"})
 
@@ -379,8 +381,7 @@ class NotListedTests(ConcurrencyTestCase):
     """What a check doesn't find isn't always deleted on iCloud."""
 
     def move_on_icloud(self, path, folder):
-        item = self.cloud.items[self.cloud.find(path)]
-        item.update(parent=self.cloud.find(folder), structure=item["structure"] + 1)
+        self.cloud.change(path, parent=self.cloud.find(folder))
 
     def check_while(self, path, action):
         """Run a crawl, and do *action* when that has listed the folder at *path*."""
@@ -473,10 +474,10 @@ class ReplacedFileTests(ConcurrencyTestCase):
         self.have_placeholders("/a", "/D/", "/D/b")
         answer = self.cloud.get_file
 
-        def get_file(remote_id, *args, **kwargs):
-            if self.cloud.path(remote_id).startswith(TRASH_PARENT_ID):
+        def get_file(document_id, *args, **kwargs):
+            if self.cloud.path(self.cloud.file_id(document_id)).startswith(TRASH_PARENT_ID):
                 raise PyiCloudAPIResponseException("Document deleted", 409)
-            return answer(remote_id, *args, **kwargs)
+            return answer(document_id, *args, **kwargs)
 
         self.cloud.get_file = Mock(side_effect=get_file)
 
@@ -511,9 +512,8 @@ class ReplacedFileTests(ConcurrencyTestCase):
 
     def test_name_taken_by_a_file_that_is_known_here(self):
         for path, name in (("/a", "c"), ("/D/b", "a")):
-            item = self.cloud.items[self.cloud.find(path)]
-            item.update(name=name, parent=self.cloud.find("/"), structure=2)
-        self.cloud.items[self.cloud.find("/c")]["parent"] = TRASH_PARENT_ID
+            self.cloud.change(path, name=name, parent=self.cloud.find("/"))
+        self.cloud.change("/c", parent=TRASH_PARENT_ID)
         self.assertEqual(self.read("/a"), -errno.EIO)
         self.assert_everywhere({"/D": None, "/a": b"/D/b"})
 
@@ -624,8 +624,7 @@ class NameInUseTests(ConcurrencyTestCase):
         """Give items, each by its path with "_" for "/", another name in the same folder, all at once."""
         found = {self.cloud.find("/" + path.replace("_", "/")): name for path, name in names.items()}
         for remote_id, name in found.items():
-            self.cloud.items[remote_id]["name"] = name
-            self.cloud.items[remote_id]["structure"] += 1
+            self.cloud.change(remote_id, name=name)
 
     def each_check(self):
         """Yield a crawl and a check of the opened folder, starting anew for each."""
@@ -685,8 +684,8 @@ class NameInUseTests(ConcurrencyTestCase):
             self.have("/A/", "/A/A/", "/A/A/x")
             self.write("/A/new", b"new")
             outer, inner = self.cloud.find("/A"), self.cloud.find("/A/A")
-            self.cloud.items[inner]["parent"] = self.cloud.items[outer]["parent"]
-            self.cloud.items[outer]["parent"] = TRASH_PARENT_ID
+            self.cloud.change(inner, parent=self.cloud.items[outer]["parent"])
+            self.cloud.change(outer, parent=TRASH_PARENT_ID)
             check()
             self.assert_contents(b"/A/A/x", b"new")
             self.assertEqual(self.cloud.tree()["/A/x"], b"/A/A/x")
@@ -694,8 +693,8 @@ class NameInUseTests(ConcurrencyTestCase):
     def test_folder_moved_into_one_that_was_in_it(self):
         self.have("/A/", "/A/x", "/A/B/", "/A/B/y")
         outer, inner = self.cloud.find("/A"), self.cloud.find("/A/B")
-        self.cloud.items[inner]["parent"] = self.cloud.items[outer]["parent"]
-        self.cloud.items[outer]["parent"] = inner
+        self.cloud.change(inner, parent=self.cloud.items[outer]["parent"])
+        self.cloud.change(outer, parent=inner)
         self.engine._refresh_folders(["/A/B"])
         self.assertEqual(self.read("/A/B/y"), b"/A/B/y")
         self.check()

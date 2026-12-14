@@ -1,4 +1,5 @@
 import errno
+import itertools
 import os
 import time
 import unittest
@@ -6,41 +7,76 @@ from unittest.mock import Mock, patch
 
 import test_driver
 from driver import ROOT_DRIVEWSID, TRASH_PARENT_ID, is_desktop_trash_path
+from pyicloud.exceptions import PyiCloudAPIResponseException
 from pyicloud.services.drive import DriveNode
+
+ZONE = "com.apple.CloudDocs"
+
+
+class NotKnown(BaseException):
+    """What the real iCloud answers to a request hasn't been tried, so no code should depend on it."""
 
 
 class FakeICloud:
     """iCloud Drive in memory, at the level of pyicloud's DriveService.
 
-    As on the real one, two items in a folder never have the same name, a
-    change needs the item's current etag, a folder gets another one when
-    something is added to it, and refusals come as a status.
+    It answers as the real one was seen to do, and raises NotKnown for what
+    wasn't tried there. An etag has two halves. Moving and deleting change only
+    the first; saving a file changes both, and so does RENAMING it, which keeps
+    its size and dateModified. Moves and deletes need the current etag, but
+    renames and new contents are accepted whatever has happened to the item
+    since, even in the trash. Only folders can be listed.
     """
 
     service_root, _document_root, params = "https://drive", "https://docs", {}
 
     def __init__(self):
-        self.items = {ROOT_DRIVEWSID: {"type": "FOLDER", "name": "root", "parent": None, "structure": 1}}
+        self.items = {
+            ROOT_DRIVEWSID: {"type": "FOLDER", "name": "root", "parent": None, "structure": 1, "content": 1}
+        }
         self.session = self
         self.log = []  # What was done, as (what, path before it).
         self.refuse = set()  # Such changes are answered with UNKNOWN.
+        self.serial = itertools.count(1)
+        self.clock = itertools.count(1767225600)  # When other devices save something; 2026-01-01.
 
     def add(self, path, body=None):
         return self._new(self.find(os.path.dirname(path)), os.path.basename(path), body)
 
-    def _new(self, parent, name, body):
-        remote_id = "item-%d" % len(self.items)
+    def _new(self, parent, name, body, document_id=None, mtime=None):
         kind = "FOLDER" if body is None else "FILE"
+        remote_id = "%s::%s::%s" % (kind, ZONE, document_id or "item-%d" % next(self.serial))
+        if remote_id in self.items:
+            raise NotKnown("a second file with the same document_id")
         self.items[remote_id] = {
-            "type": kind, "name": self._free_name(parent, name), "parent": parent, "body": body, "structure": 1, "content": 1,
+            "type": kind, "name": self._free_name(parent, name, body is None), "parent": parent, "body": body,
+            "structure": 1, "content": 1, "mtime": mtime or next(self.clock),
         }
         self.items[parent]["structure"] += 1
         return remote_id
 
-    def _free_name(self, parent, name):
+    def change(self, path, **changes):
+        """Give the item at *path*, or with that id, another "name", "parent" or "body", like another device."""
+        item = self.items[self.find(path) if path.startswith("/") else path]
+        if "body" in changes:
+            item["mtime"] = next(self.clock)
+        self._update(item, changes)
+
+    @staticmethod
+    def _update(item, changes):
+        item.update(changes)
+        item["structure"] += 1
+        if "body" in changes or "name" in changes:
+            item["content"] += 1
+
+    def _free_name(self, parent, name, is_folder):
+        if len(name) > 255:
+            raise NotKnown("a name of more than 255 characters")
+        if parent == TRASH_PARENT_ID:
+            return name
         taken, number, free = {self.items[child]["name"] for child in self._children(parent)}, 2, name
         while free in taken:
-            base, extension = os.path.splitext(name)
+            base, extension = (name, "") if is_folder else os.path.splitext(name)
             free, number = "%s %d%s" % (base, number, extension), number + 1
         return free
 
@@ -68,19 +104,47 @@ class FakeICloud:
 
     def _data(self, remote_id):
         item = self.items[remote_id]
-        data = {"drivewsid": remote_id, "docwsid": remote_id, "name": item["name"], "type": item["type"],
-                "parentId": item["parent"], "zone": "z", "status": "OK"}
+        data = {"drivewsid": remote_id, "docwsid": remote_id.split("::")[-1], "name": item["name"],
+                "type": item["type"], "parentId": item["parent"], "zone": ZONE}
         if item["parent"]:
-            data["etag"] = "%d::%d" % (item["structure"], item["content"])
+            data["etag"] = self.etag(remote_id)
+        if item["parent"] == TRASH_PARENT_ID:
+            data["restorePath"] = item["name"]
         if item["type"] == "FILE":
-            data.update(size=len(item["body"]), dateModified="2026-01-01T00:00:00Z")
+            base, extension = os.path.splitext(item["name"])
+            if extension:
+                data.update(name=base, extension=extension[1:])
+            modified = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(item["mtime"]))
+            data.update(size=len(item["body"]), dateModified=modified)
         return data
 
+    def etag(self, remote_id):
+        return "%(structure)d::%(content)d" % self.items[remote_id]
+
     def get_node_data(self, remote_id, share_id=None):
-        data = self._data(remote_id)
-        if data["type"] != "FILE":
-            data["items"] = [self._data(child) for child in self._children(remote_id)]
-        return data
+        return self._list([remote_id])[0]
+
+    def _list(self, remote_ids):
+        """Answer retrieveItemDetailsInFolders."""
+        if any(remote_id.startswith("FILE::") for remote_id in remote_ids):
+            raise PyiCloudAPIResponseException("Authentication required for Account.", 500)
+        answers = []
+        for remote_id in remote_ids:
+            if remote_id in self.items:
+                children = [self._data(child) for child in self._children(remote_id)]
+                answers.append({**self._data(remote_id), "status": "OK", "numberOfItems": len(children), "items": children})
+            elif remote_id == TRASH_PARENT_ID:
+                raise NotKnown("listing the trash")
+            else:
+                answers.append({"status": "ID_INVALID", "numberOfItems": 0, "items": []})
+        return answers
+
+    def details(self, remote_ids):
+        """Answer retrieveItemDetails."""
+        if ROOT_DRIVEWSID in remote_ids or TRASH_PARENT_ID in remote_ids or not remote_ids:
+            raise NotKnown("details of the top folder, the trash or nothing")
+        known = [self._data(remote_id) for remote_id in remote_ids if remote_id in self.items]
+        return {"items": [{key: value for key, value in data.items() if key != "type"} for data in known]}
 
     @property
     def root(self):
@@ -90,54 +154,90 @@ class FakeICloud:
         if files:  # The contents of a file, which change nothing yet. Here, they are their own checksum.
             body = next(iter(files.values())).read()
             answer = {"singleFile": {
-                "fileChecksum": body, "wrappingKey": "w", "referenceChecksum": "r", "size": len(body), "receipt": "c",
+                "fileChecksum": body, "wrappingKey": "w", "referenceChecksum": "r", "size": len(body),
+                **({"receipt": "c"} if body else {}),
             }}
-        elif url == self._document_root + "/ws/z/update/documents":
+        elif url == self._document_root + "/ws/%s/update/documents" % ZONE:
             answer = self.commit(json)
-        else:  # Lists several folders.
-            answer = [self.get_node_data(item["drivewsid"]) for item in json]
+        elif url == self.service_root + "/retrieveItemDetailsInFolders":
+            answer = self._list([item["drivewsid"] for item in json])
+        elif url == self.service_root + "/retrieveItemDetails":
+            answer = self.details([item["drivewsid"] for item in json["items"]])
+        else:
+            raise NotKnown(url)
         return Mock(json=Mock(return_value=answer))
 
     def commit(self, command):
         """Give the contents that were sent before to a file, or add one with them."""
-        body = command["data"]["signature"]
-        remote_id, folder = command["document_id"], command["path"]["starting_document_id"]
-        is_new = command["command"] == "add_file"
-        path = self.path(folder).rstrip("/") + "/" + command["path"]["path"] if is_new else self.path(remote_id)
-        if ("upload" if is_new else "update", path) in self.refuse:
-            return {"status": {"status_code": 0}, "results": [{"status": {"status_code": 5, "error_message": "full"}}]}
-        if is_new:
-            remote_id = self._new(folder, command["path"]["path"], body)
+        body, mtime = command["data"]["signature"], command["mtime"] // 1000
+        if command["command"] == "add_file":
+            docwsid, name = command["path"]["starting_document_id"], command["path"]["path"]
+            folder = next((key for key in self.items if key in (ROOT_DRIVEWSID, "FOLDER::%s::%s" % (ZONE, docwsid))
+                           and key.endswith("::" + docwsid)), None)
+            if folder is None:
+                raise NotKnown("a new file for an unknown folder")
+            if ("upload", self.path(folder).rstrip("/") + "/" + name) in self.refuse:
+                return self._refused()
+            remote_id = self._new(folder, name, body, command["document_id"], mtime)
             self.log.append(("upload", self.path(remote_id)))
-        else:
-            item = self.items[remote_id]
-            item.update(body=body, content=item["content"] + 1)
+        else:  # Whatever name and folder it is said to have.
+            remote_id = self.file_id(command["document_id"])
+            if remote_id not in self.items:
+                raise NotKnown("new contents for an unknown file")
+            if ("update", self.path(remote_id)) in self.refuse:
+                return self._refused()
+            self._update(self.items[remote_id], {"body": body, "mtime": mtime})
             self.log.append(("update", self.path(remote_id)))
-        return {"status": {"status_code": 0}, "results": [{"status": {"status_code": 0}}]}
+        item = self.items[remote_id]
+        return {"results": [{"status": {"status_code": 0, "error_message": "OK"}, "document": {
+            "document_id": remote_id.split("::")[-1], "item_id": "i", "etag": self.etag(remote_id), "name": item["name"],
+            "size": len(body), "parent_id": item["parent"].split("::")[-1], "mtime": command["mtime"], "zone": ZONE,
+            "deleted": False, "type": "FILE",
+        }}]}
+
+    @staticmethod
+    def _refused():
+        return {"results": [{"status": {"status_code": 5, "error_message": "full"}}]}
 
     def _get_token_from_cookie(self):
         return {}
 
     def _get_upload_contentws_url(self, stream, zone, params):
-        return "unused", "https://content"
+        return "new-%d" % next(self.serial), "https://content"
 
     def _raise_if_error(self, response):
         pass
 
     def _change(self, what, remote_id, etag, **changes):
+        item = self.items.get(remote_id)
+        if item is None:
+            if what == "move":
+                raise NotKnown("moving an unknown item")
+            return {"items": [{"status": "ID_INVALID" if what == "rename" else "ETAG_CONFLICT"}]}
         path = self.path(remote_id)
+        if (what, path) in self.refuse:
+            return {"items": [{"drivewsid": remote_id, "status": "UNKNOWN"}]}
+        if what != "rename":
+            if changes["parent"] not in (TRASH_PARENT_ID, *self.items):
+                return {"items": [{"status": "DESTINATION_ID_INVALID"}]}
+            if etag != self.etag(remote_id):
+                return {"items": [{**self._data(remote_id), "status": "ETAG_CONFLICT"}]}
+            if item["parent"] == TRASH_PARENT_ID and (what == "move" or item["type"] == "FILE"):
+                raise NotKnown("moving or deleting what was deleted, with its current etag")
+            if what == "move" and item["parent"] == changes["parent"]:
+                raise NotKnown("moving to the same folder")
+        elif item["name"] == changes["name"]:
+            raise NotKnown("renaming to the same name")
         into_itself = what == "move" and (self.path(changes["parent"]) + "/").startswith(path + "/")
-        if (what, path) in self.refuse or path.startswith(TRASH_PARENT_ID) or into_itself:
-            return {"items": [{"drivewsid": remote_id, "parentId": self.items[remote_id]["parent"], "status": "UNKNOWN"}]}
-        if etag != self._data(remote_id)["etag"]:
-            return {"items": [{**self._data(remote_id), "status": "ETAG_CONFLICT"}]}
-        item = self.items[remote_id]
-        parent = changes.get("parent", item["parent"])
-        item["parent"] = None  # Its own name isn't taken.
-        item.update(parent=parent, name=self._free_name(parent, changes.get("name", item["name"])))
-        item["structure"] += 1
+        if not into_itself:  # That does nothing.
+            parent, item["parent"] = changes.get("parent", item["parent"]), None  # Its own name isn't taken.
+            name = self._free_name(parent, changes.get("name", item["name"]), item["type"] != "FILE")
+            renamed = {"name": name} if name != item["name"] else {}
+            self._update(item, {"parent": parent, **renamed})
+            if what == "move":
+                self.items[parent]["structure"] += 1
         self.log.append((what, path))
-        return {"items": [self._data(remote_id)]}
+        return {"items": [{**self._data(remote_id), "status": "OK"}]}
 
     def move_items_to_trash(self, remote_id, etag):
         return self._change("trash", remote_id, etag, parent=TRASH_PARENT_ID)
@@ -149,13 +249,24 @@ class FakeICloud:
         return self._change("move", nodes[0].data["drivewsid"], nodes[0].data["etag"], parent=destination.data["drivewsid"])
 
     def create_folders(self, parent, name):
-        if self._free_name(parent, name) != name:
+        if parent not in self.items:
+            return {"folders": [{"status": "DESTINATION_ID_INVALID"}]}
+        if len(name) > 255:
+            return {"folders": [{"status": "FORBIDDEN"}]}
+        if self._free_name(parent, name, True) != name or ("mkdir", self.path(parent).rstrip("/") + "/" + name) in self.refuse:
             return {"folders": [{"status": "UNKNOWN"}]}
         self.log.append(("mkdir", self.path(self._new(parent, name, None))))
         return {"folders": [{"status": "OK"}]}
 
-    def get_file(self, remote_id, zone=None, **kwargs):
-        return Mock(iter_content=lambda size: iter([self.items[remote_id]["body"]]))
+    @staticmethod
+    def file_id(document_id):
+        return "FILE::%s::%s" % (ZONE, document_id)
+
+    def get_file(self, document_id, zone=None, **kwargs):
+        body = self.items[self.file_id(document_id)]["body"]
+        if not body:
+            raise PyiCloudAPIResponseException("Bad Request", 400)
+        return Mock(iter_content=lambda size: iter([body]))
 
 
 class CloudTestCase(test_driver.DesktopTestCase):
@@ -269,13 +380,13 @@ class SimilarNamesTests(CloudTestCase):
     def test_renamed_on_icloud(self):
         for path, _similar in self.each_pair():
             self.kept = {"/z": None, "/z/a": path.encode() + b"/a"}
-            self.cloud.items[self.cloud.find(path)]["name"] = "z"
+            self.cloud.change(path, name="z")
             self.crawl()
 
     def test_deleted_on_icloud(self):
         self.kept = {}
         for path, _similar in self.each_pair():
-            self.cloud.items[self.cloud.find(path)]["parent"] = TRASH_PARENT_ID
+            self.cloud.change(path, parent=TRASH_PARENT_ID)
             self.crawl()
 
 
@@ -356,8 +467,8 @@ class ReusedNameTests(CloudTestCase):
         remote_id = self.cloud.find("/f")
         self.cloud.refuse.add(("trash", "/f"))
         self.engine.sync_dirty_entries()
-        self.cloud.items[remote_id]["name"] = "g"
-        self.cloud.items[self.cloud.find("/B/x")].update(parent=ROOT_DRIVEWSID, name="f")
+        self.cloud.change(remote_id, name="g")
+        self.cloud.change("/B/x", parent=ROOT_DRIVEWSID, name="f")
         self.crawl()
         self.assertEqual(self.mirror.read("/f", 10, 0), b"/B/x")
         self.assertEqual(self.state.get_entry("/f")["remote_drivewsid"], self.cloud.find("/f"))
@@ -487,9 +598,9 @@ class ReusedNameTests(CloudTestCase):
 
     def test_deleted_file_changed_elsewhere_comes_back_without_a_trace(self):
         self.remove("/f")
-        self.cloud.items[self.cloud.find("/f")].update(body=b"theirs", content=2)
+        self.cloud.change("/f", body=b"theirs")
         self.remove("/A/x")
-        self.cloud.items[self.cloud.find("/A/x")].update(body=b"theirs", content=2)
+        self.cloud.change("/A/x", body=b"theirs")
         self.remove("/A")
         self.remove("/B")
         self.crawl()
@@ -538,7 +649,7 @@ class KeptDeletesTests(CloudTestCase):
         self.have("/B/", "/B/z")
         self.rename("/A/x", "/B/x")
         self.remove("/B/x")
-        self.cloud.items[self.cloud.find("/B")]["parent"] = TRASH_PARENT_ID
+        self.cloud.change("/B", parent=TRASH_PARENT_ID)
         self.crawl()
         self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
 
@@ -621,7 +732,7 @@ class MovedFolderTests(CloudTestCase):
         self.cloud.refuse.update({("move", "/A/x"), ("trash", "/A/sub/z")})
         self.engine.sync_dirty_entries()
         self.cloud.refuse.clear()
-        self.cloud.items[self.cloud.find("/A")]["name"] = "B"
+        self.cloud.change("/A", name="B")
         self.crawl()
         self.assert_everywhere({"/B": None, "/B/sub": None, "/P": None, "/P/y": b"/P/y", "/x": b"/A/x"})
 
@@ -656,7 +767,7 @@ class MovedFolderTests(CloudTestCase):
 
     def test_move_whose_upload_fails_is_not_sent_again(self):
         self.rename("/A/x", "/P/x2")
-        with patch.object(self.engine, "_upload", Mock(side_effect=RuntimeError("500"))):
+        with patch.object(self.engine, "_send_contents", Mock(side_effect=RuntimeError("500"))):
             self.engine.sync_dirty_entries()
         self.assertEqual(self.crawl()["conflicts"], 0)
         self.assert_everywhere({

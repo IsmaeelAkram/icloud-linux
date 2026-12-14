@@ -13,6 +13,7 @@ def meta(path, remote_id, entry_type="file", size=3, etag="etag-1"):
         "remote_drivewsid": remote_id,
         "remote_docwsid": remote_id,
         "remote_etag": etag,
+        "remote_stamp": None,
         "remote_zone": "zone",
         "remote_shareid": None,
         "size": size,
@@ -25,7 +26,9 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
         super().setUp()
         self.node = Mock()
         self.engine._node_from_entry = Mock(return_value=self.node)
-        self.engine._ensure_remote_parent = Mock(return_value=Mock(get_children=Mock(return_value=[])))
+        self.engine._ensure_remote_parent = Mock(
+            return_value=Mock(data={"zone": "zone"}, get_children=Mock(return_value=[]))
+        )
 
     def apply(self, *metas, started=None):
         return self.engine._apply_remote_snapshot(
@@ -35,9 +38,9 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
         )
 
     def upload(self, path, new_id, size=7):
-        self.engine._moved_elsewhere = Mock(return_value=(None, None))  # It was deleted.
-        self.engine._upload = Mock()
-        self.engine._refresh_child_meta = Mock(return_value=meta(path, new_id, size=size, etag="etag-2"))
+        self.engine._current_item = Mock(return_value=None)  # It was deleted.
+        self.engine._send_contents = Mock(return_value=("doc", {}))
+        self.engine._commit = Mock(return_value=meta(path, new_id, size=size, etag="etag-2"))
         self.engine._sync_file(self.state.get_entry(path))
 
     def begin_crawl(self):
