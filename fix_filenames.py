@@ -155,11 +155,11 @@ def main():
                         UPDATE entries
                         SET path        = ? || SUBSTR(path,        ?),
                             parent_path = ? || SUBSTR(parent_path, ?)
-                        WHERE path LIKE ?
+                        WHERE SUBSTR(path, 1, ?) = ?
                         """,
                         (new_prefix, prefix_len + 1,
                          new_prefix, prefix_len + 1,
-                         old_prefix + '%')
+                         prefix_len, old_prefix)
                     )
                     db.commit()
                     print(f'  -> DIR OK')
