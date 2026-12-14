@@ -6,6 +6,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_concurrent_changes
+from pyicloud.exceptions import PyiCloudAPIResponseException
+from requests.exceptions import ConnectTimeout
 
 THEIRS = test_concurrent_changes.THEIRS
 
@@ -216,12 +218,129 @@ class ChangesInDeletedFolderTests(OtherDeviceTestCase):
         self.delete_on_icloud("/P")
         return type(self.cloud).commit(self.cloud, *args, **kwargs)
 
+    def test_what_is_in_a_moved_folder_is_not_listed(self):
+        """Only the folders above the moved one can be deleted ones."""
+        self.have(*["/Work/%d/" % number for number in range(30)], *["/Work/%d/x" % number for number in range(30)])
+        self.rename("/Work", "/P/sub/W")
+        self.write("/P/sub/W/29/x", b"mine")
+        with patch.object(self.engine, "_request_folders", wraps=self.engine._request_folders) as request:
+            self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.tree()["/P/sub/W/29/x"], b"mine")
+        listed = [len(call.args[0]) for call in request.call_args_list]
+        self.assertLess(sum(listed), 12, listed)
+
     def test_sync_now(self):
         self.write("/P/sub/new", b"mine")
         self.delete_on_icloud("/P")
         self.engine.listed_at.clear()  # That was long ago.
         self.assertTrue(self.engine.run_manual_sync()["ok"])
         self.assertEqual(self.cloud.tree()["/P/sub/new"], b"mine")
+
+
+class FolderThatCannotBeListedTests(OtherDeviceTestCase):
+    """iCloud gives no answer about one folder, so it can't be checked whether it was deleted."""
+
+    FAILURES = (
+        ConnectTimeout("timed out"), PyiCloudAPIResponseException("broken", 500), PyiCloudAPIResponseException("no", 503),
+    )
+
+    def setUp(self):
+        super().setUp()
+        del self.engine.UPLOAD_RETRY_SECONDS
+        self.engine.THROTTLED_RETRY_SECONDS = 0
+        self.engine.request_remote_refresh = Mock()
+        self.now = time.monotonic()
+        clock = patch("driver.time.monotonic", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.have("/Big/", "/Big/sub/", "/Big/sub/f", "/Big/x", "/Other/", "/Other/g", "/P/", "/P/f", "/top")
+        self.bad = self.cloud.find("/Big")
+
+    def cannot_list(self, failure):
+        """Have each request fail that asks about /Big; return the list of how many were asked about at once."""
+        post, asked = type(self.cloud).post, []
+
+        def fail(url, json=None, **kwargs):
+            if isinstance(json, list):
+                asked.append(len(json))
+                if self.bad in [item["drivewsid"] for item in json]:
+                    raise failure
+            return post(self.cloud, url, json=json, **kwargs)
+
+        self.cloud.post = fail
+        return asked
+
+    def passes(self, seconds):
+        for _ in range(seconds // 30):
+            self.now += 30
+            self.engine.sync_dirty_entries()
+
+    def test_everything_is_sent(self):
+        for failure in self.FAILURES:
+            with self.subTest(failure=failure):
+                self.cloud.post = type(self.cloud).post.__get__(self.cloud)
+                body = str(failure).encode()
+                for path in ("/Big/sub/f", "/Big/x", "/Other/g", "/top"):
+                    self.write(path, body)
+                self.cannot_list(failure)
+                self.passes(600)
+                tree = self.cloud.tree()
+                self.assertEqual({tree[path] for path in ("/Big/sub/f", "/Big/x", "/Other/g", "/top")}, {body})
+                self.assertEqual(self.state.list_dirty_entries(), [])
+                self.assertIn("/Big", str(self.engine.logger.warning.call_args_list))
+
+    def test_folder_above_it_renamed(self):
+        for failure in self.FAILURES:
+            with self.subTest(failure=failure):
+                old, new = ("/Big", "/New") if self.mirror.exists("/Big") else ("/New", "/Big")
+                self.bad = self.cloud.find(old + "/sub")
+                self.rename(old, new)
+                self.cannot_list(failure)
+                self.write("/Other/g", new.encode())
+                self.passes(600)
+                self.assertEqual(self.cloud.tree()["/Other/g"], new.encode())
+                self.assertEqual(self.state.list_dirty_entries(), [])
+
+    def test_it_is_seldom_asked_about(self):
+        for failure in self.FAILURES:
+            with self.subTest(failure=failure):
+                self.write("/Big/sub/f", str(failure).encode())
+                asked = self.cannot_list(failure)
+                self.passes(6 * 3600)
+                self.assertLess(len(asked), 60)
+
+    def test_sent_again_if_it_was_deleted(self):
+        for failure in self.FAILURES:
+            with self.subTest(failure=failure):
+                self.write("/Big/sub/f", b"mine")
+                self.write("/P/f", b"mine too")
+                commit = type(self.cloud).commit
+
+                def delete_first(command):
+                    self.delete_on_icloud("/Big")
+                    self.cloud.commit = commit.__get__(self.cloud)
+                    return self.cloud.commit(command)
+
+                self.cloud.commit = delete_first
+                self.cannot_list(failure)
+                self.passes(600)
+                self.cloud.post = type(self.cloud).post.__get__(self.cloud)
+                self.delete_on_icloud("/P")  # That was checked, so this is later.
+                self.passes(3600)
+                self.engine.request_remote_refresh.assert_called()
+                self.settle()
+                tree = self.cloud.tree()
+                self.assertEqual(tree["/Big/sub/f"], b"mine")
+                self.assertNotIn("/P", tree)
+                self.have("/P/", "/P/f")
+                self.bad = self.cloud.find("/Big")
+
+    def test_offline(self):
+        self.write("/Big/sub/f", b"mine")
+        with patch.object(self.cloud, "post", Mock(side_effect=ConnectionError("offline"))) as post:
+            self.assertRaises(ConnectionError, self.engine.sync_dirty_entries)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(self.engine.unanswered, {})
 
 
 class DeletedInConflictCopyTests(OtherDeviceTestCase):

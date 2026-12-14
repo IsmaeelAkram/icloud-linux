@@ -403,6 +403,8 @@ def write_sync_marker(path, result, started_at, started_monotonic):
     if result.get("advice"):
         # What to do about the error; sync.py prints it instead of its own hint.
         marker["advice"] = result["advice"]
+    if result.get("files_being_written"):
+        marker["files_being_written"] = int(result["files_being_written"])  # Part of uploads_remaining.
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".sync_done.")
@@ -749,13 +751,6 @@ class SyncState:
                 (*self._inside(synced_path), since, int(time.time())),
             ).fetchall():
                 self.clear_remote_identity(row["path"])
-
-    def list_synced_since(self, since):
-        with self.lock:
-            rows = self.conn.execute(
-                "SELECT * FROM entries WHERE last_synced_at BETWEEN ? AND ?", (since, int(time.time()))
-            ).fetchall()
-        return [self._decode_entry(dict(row)) for row in rows]
 
     def mark_hydrated(self, path, local_sha256=None, size=None, mtime=None):
         with self.transaction():
@@ -1470,6 +1465,17 @@ class CrawlAborted(RuntimeError):
         self.reason = reason
 
 
+class Pause:
+    """For how long requests of one kind wait after iCloud has throttled one, which holds up no other kind."""
+
+    def __init__(self):
+        self.until = 0  # monotonic
+        self.seconds = 0  # How long the last one was.
+
+    def is_on(self):
+        return time.monotonic() < self.until
+
+
 class ICloudSyncEngine:
     # How long the remote crawl waits for one folder listing before skipping it.
     CRAWL_FOLDER_TIMEOUT_SECONDS = 60
@@ -1495,9 +1501,10 @@ class ICloudSyncEngine:
     # this many times the configured interval.
     THROTTLED_CRAWL_PAUSE_SECONDS = 60
     THROTTLED_MAX_INTERVAL_FACTOR = 4
-    # Uploads, background downloads and checks of opened files pause this long
-    # after iCloud throttled any request, and twice as long each time that the
-    # first request after a pause is throttled too, up to the limit.
+    # Background downloads pause this long after iCloud throttled a download,
+    # and uploads and checks of opened files after it throttled any other
+    # request. That is twice as long each time that the first request after a
+    # pause is throttled too, up to the limit.
     THROTTLED_PAUSE_SECONDS = 60
     THROTTLED_PAUSE_LIMIT_SECONDS = 1800
     # Opening files that aren't downloaded fails at once for this long after
@@ -1628,8 +1635,13 @@ class ICloudSyncEngine:
         self.not_applied = {}
         # Ids of deleted folders that kept the last upload pass from sending what is in them.
         self.folders_found_deleted = set()
-        # When the first upload was sent since it was last checked that no folder above one was deleted.
-        self.unchecked_since = None
+        # {iCloud id: {"since": when it was sent, "ask_at": not before
+        # (monotonic)}} of what was sent since it was last checked that no
+        # folder above it was deleted. Protected by state.lock.
+        self.sent_unchecked = {}
+        # {iCloud id: (how often, when to ask again (monotonic))} of folders that
+        # iCloud gave no answer about when it was asked whether they were deleted.
+        self.unanswered = {}
         self.retired_lock = threading.Lock()
         # Held while listings are applied, so a crawl and a folder refresh
         # never interleave. Taken before state.lock, and never held during a
@@ -1638,15 +1650,16 @@ class ICloudSyncEngine:
         # Paths being uploaded, created or moved right now: iCloud may already
         # list the result before it is recorded here.
         self.syncing_paths = set()
-        # While iCloud throttles requests (monotonic), and how long the last such pause was.
-        self.throttled_until = 0
-        self.throttled_pause = 0
+        # While iCloud throttles downloads, and while it throttles other requests.
+        self.downloads_pause = Pause()
+        self.requests_pause = Pause()
         self.no_downloads_until = 0
         # What was in folders when a download failed: {path: (when (monotonic), when, {name: meta})}.
         self.folder_lookups = {}
         # Changes that could not be sent: {iCloud id or path: {"state": what was
         # to be sent, "failures": how often, "until": when to try again
-        # (monotonic), "not_in_pass": which pass is too early for that}}.
+        # (monotonic), "pass": in which pass, "put_off": whether it stopped that
+        # one, so that all others are to be sent first}}.
         self.failed_uploads = {}
         self.upload_pass = 0  # Counts them.
         self.upload_pass_stopped = False
@@ -2162,7 +2175,7 @@ class ICloudSyncEngine:
         try:
             size = os.path.getsize(tmp_path)
             checksum = sha256_file(tmp_path)
-            self._note_api_ok(request_started)
+            self._note_api_ok(request_started, self.downloads_pause)
             with self.state.lock:
                 current = self.state.get_entry(path)
                 if not current or current["remote_drivewsid"] != entry["remote_drivewsid"]:
@@ -2199,7 +2212,7 @@ class ICloudSyncEngine:
             return False
         if not self._path_allowed(path):
             return False
-        if self.auth_expired_since is not None or self._is_throttled():
+        if self.auth_expired_since is not None or self.requests_pause.is_on():
             # Every request would fail the same way.
             return False
         entry = self.state.get_entry(path)
@@ -3406,7 +3419,7 @@ class ICloudSyncEngine:
     def _retry_delay_for_attempt(self, attempt):
         return min(300, 5 * (2 ** max(0, attempt - 1)))
 
-    def _note_api_error(self, exc, op, path=None):
+    def _note_api_error(self, exc, op, path=None, is_download=False):
         """Classify a failed iCloud request and record session-wide problems.
 
         Returns the classify_icloud_error() category. Never raises: it runs in
@@ -3435,21 +3448,21 @@ class ICloudSyncEngine:
                         advice,
                     )
             elif category == "throttled":
-                now = time.monotonic()
+                pause = self.downloads_pause if is_download else self.requests_pause
                 with self.api_state_lock:
-                    newly_throttled = now >= self.throttled_until
+                    newly_throttled = not pause.is_on()
                     if newly_throttled:
-                        self.throttled_pause = min(
-                            max(self.throttled_pause * 2, self.THROTTLED_PAUSE_SECONDS),
-                            self.THROTTLED_PAUSE_LIMIT_SECONDS,
+                        pause.seconds = min(
+                            max(pause.seconds * 2, self.THROTTLED_PAUSE_SECONDS), self.THROTTLED_PAUSE_LIMIT_SECONDS
                         )
-                        self.throttled_until = now + self.throttled_pause
+                        pause.until = time.monotonic() + pause.seconds
                 if newly_throttled:
                     self.logger.warning(
-                        "iCloud asks for fewer requests (%s during %s): downloads and uploads are paused for %s s",
+                        "iCloud asks for fewer requests (%s during %s): %s are paused for %s s",
                         _error_summary(exc),
                         where,
-                        self.throttled_pause,
+                        "background downloads" if is_download else "uploads",
+                        pause.seconds,
                     )
             elif category == "environment":
                 summary = _error_summary(exc)
@@ -3469,18 +3482,19 @@ class ICloudSyncEngine:
         except Exception:
             return "other"
 
-    def _note_api_ok(self, started_mono):
-        """Record a successful iCloud request that started at *started_mono*.
+    def _note_api_ok(self, started_mono, pause=None):
+        """Record a successful iCloud request that started at *started_mono*, of the kind that *pause* is for.
 
         Only a request that started after the session was marked expired clears
         the mark; one that was already in flight proves nothing. FUSE threads
         call this while holding a path lock, so warmup resumes on its own thread.
         """
+        pause = pause or self.requests_pause
         with self.api_state_lock:
             self.last_api_ok_at = time.time()
             self.no_downloads_until = 0
-            if started_mono >= self.throttled_until:
-                self.throttled_pause = 0
+            if started_mono >= pause.until:
+                pause.seconds = 0
             expired_mono = self.auth_expired_since_mono
             if expired_mono is None or started_mono <= expired_mono:
                 return
@@ -3498,28 +3512,14 @@ class ICloudSyncEngine:
                 # Don't turn the request that just succeeded into a failure.
                 self.logger.error("Could not resume background cache warmup: %s", exc)
 
-    def _is_throttled(self):
-        return time.monotonic() < self.throttled_until
-
-    def _download_unless_throttled(self, path):
-        """Call ensure_local_file() when iCloud doesn't throttle requests; return False if the engine stops first."""
-        while True:
-            while self._is_throttled():
-                # The other downloads wait for this worker.
-                if self.stop_event.wait(self.throttled_until - time.monotonic()):
-                    return False
-            try:
-                self.ensure_local_file(path)
-                return True
-            except Exception as exc:
-                if classify_icloud_error(exc) != "throttled":
-                    raise
-                self._note_api_error(exc, "download", path)
-
     def _download_job(self, path):
         retry_delay = None
         paused = False
         try:
+            while self.downloads_pause.is_on():
+                # The other downloads wait for this worker.
+                if self.stop_event.wait(self.downloads_pause.until - time.monotonic()):
+                    return
             if self.auth_expired_since is not None:
                 # Not counted as an attempt. The path is scheduled again by the
                 # warmup resume in _note_api_ok(), by the next refresh, or at
@@ -3529,8 +3529,7 @@ class ICloudSyncEngine:
                 paused = True
                 self._log_sync("download-paused", level=logging.DEBUG, path=path)
                 return
-            if not self._download_unless_throttled(path):
-                return
+            self.ensure_local_file(path)
             with self.downloads_lock:
                 self.download_retry_attempts.pop(path, None)
             self._log_sync("download-complete", level=logging.INFO, path=path)
@@ -3545,7 +3544,7 @@ class ICloudSyncEngine:
                     total,
                 )
         except Exception as exc:
-            if self._note_api_error(exc, "download", path) in ("auth", "terms"):
+            if self._note_api_error(exc, "download", path, is_download=True) in ("auth", "terms"):
                 # _note_api_error() already logged the one warning for this expiry.
                 paused = True
                 self.logger.debug(
@@ -3559,7 +3558,10 @@ class ICloudSyncEngine:
             with self.downloads_lock:
                 attempt = self.download_retry_attempts.get(path, 0) + 1
                 self.download_retry_attempts[path] = attempt
-            retry_delay = self._retry_delay_for_attempt(attempt)
+            # If it was throttled, others go first after the pause: it may be the only one that always is.
+            retry_delay = max(
+                self._retry_delay_for_attempt(attempt), math.ceil(self.downloads_pause.until - time.monotonic())
+            )
             self.logger.error(
                 "Warmup download failed for %s (attempt %s): %s; retrying in %ss",
                 path,
@@ -3639,8 +3641,9 @@ class ICloudSyncEngine:
         overlapped. Returns the result for the sync_done marker.
         """
         self._log_sync("sync-start")
-        self.failed_uploads.clear()  # The user may have solved what kept them from being sent.
-        self.throttled_until = 0
+        for failed in list(self.failed_uploads.values()):  # The user may have solved what kept them from being sent.
+            failed.update(failures=0, until=0)
+        self.requests_pause.until = 0
         error = None
         was_expired = self.auth_expired_since is not None
         uploads_remaining = self._manual_upload_pass()
@@ -4024,21 +4027,40 @@ class ICloudSyncEngine:
             entry for entry in self.state.list_dirty_entries()
             if self._entry_allowed_to_sync(entry)
         ]
-        dirty_entries = self._without_failed(dirty_entries)
-        if not dirty_entries and self.unchecked_since is None:
+        if not dirty_entries and not self._unchecked_to_ask():
             return
 
-        if self.auth_expired_since is not None or self._is_throttled():
+        if self.auth_expired_since is not None or self.requests_pause.is_on():
             self._log_sync("dirty-scan-paused", level=logging.DEBUG, dirty_count=len(dirty_entries))
             return
 
-        self._log_sync("dirty-scan", dirty_count=len(dirty_entries))
+        self.upload_pass += 1
+        keys = {self._upload_key(entry) for entry in dirty_entries}
+        self.failed_uploads = {key: failed for key, failed in self.failed_uploads.items() if key in keys}
 
-        dirty_entries = self._without_deleted_folders(dirty_entries)
-        self.unchecked_since = int(time.time())
-        if self._send_entries(dirty_entries):
-            # One may have been deleted since, and then what was sent went to iCloud's trash too.
-            self._without_deleted_folders([])
+        while True:
+            ready = self._ready_to_send()
+            if ready:
+                self._log_sync("dirty-scan", dirty_count=len(ready))
+            if not self._send_entries(self._without_deleted_folders(ready)):
+                return
+            # Only now those that stopped a pass before, with what had to wait for them.
+            put_off = [failed for failed in self.failed_uploads.values() if failed["put_off"]]
+            if not put_off:
+                break
+            for failed in put_off:
+                failed["put_off"] = False
+        # One may have been deleted since, and then what was sent went to iCloud's trash too.
+        self._without_deleted_folders([], ask_again=True)
+
+    def _ready_to_send(self):
+        """Return the changes that are to be sent now."""
+        return [
+            entry for entry in self.state.list_dirty_entries()
+            if self._entry_allowed_to_sync(entry, warn=False)
+            and not self._is_waiting(entry)
+            and (entry["tombstone"] or not self._is_unfinished(entry["path"]))
+        ]
 
     def _has_unsent(self, folder, since):
         """Say whether *folder*, which was deleted on iCloud, has something in it that only this computer has.
@@ -4047,7 +4069,8 @@ class ICloudSyncEngine:
         may have gone to the deleted folder. The caller holds state.lock.
         """
         if since is not None:
-            self.state.send_again(folder, min(since, self.unchecked_since or since))
+            self.state.send_again(folder, since)
+            self._send_unchecked_again(self.state.get_entry(folder))
         folders = [folder]
         while folders:
             current = folders.pop()
@@ -4058,20 +4081,58 @@ class ICloudSyncEngine:
                 self.track_untracked(path)
         return self.state.has_unsynced_descendants(folder)
 
-    def _without_deleted_folders(self, entries):
+    def _note_sent(self, remote_drivewsid):
+        """Note that something was added, changed or moved on iCloud, before that is recorded. The caller holds state.lock."""
+        self.sent_unchecked.setdefault(remote_drivewsid, {"since": int(time.time()), "ask_at": 0})
+
+    def _unchecked_to_ask(self):
+        """Return the ids of what was sent, but not checked since, if it is time for that."""
+        now = time.monotonic()
+        with self.state.lock:
+            return [remote_id for remote_id, sent in self.sent_unchecked.items() if now >= sent["ask_at"]]
+
+    def _entries_on_icloud(self, remote_ids):
+        """Return the entries with these ids, but for those deleted here. The caller holds state.lock."""
+        entries = [self.state.get_entry_by_remote_id(remote_id) for remote_id in remote_ids]
+        return [entry for entry in entries if entry and not entry["tombstone"] and entry["synced_path"]]
+
+    def _send_unchecked_again(self, folder):
+        """Make what was sent to *folder* new, as that was deleted on iCloud. The caller holds state.lock."""
+        place = (folder["synced_path"] or folder["path"]) + "/"
+        for entry in self._entries_on_icloud(self.sent_unchecked):
+            if entry["synced_path"].startswith(place):
+                self.state.send_again(entry["path"], self.sent_unchecked[entry["remote_drivewsid"]]["since"])
+                if not is_placeholder(entry):
+                    self.state.clear_remote_identity(entry["path"])
+
+    def _without_deleted_folders(self, entries, ask_again=False):
         """Return those of *entries* that aren't in a folder that was deleted on iCloud.
 
         iCloud accepts changes there, but nobody would see them. A full check
         is started instead: it finds what is elsewhere on iCloud by now, and has
         the folder created again for what is new in it, like what was sent to
         it since the last time this was called.
+
+        If iCloud can't say whether a folder was deleted, that doesn't keep
+        anything from being sent. It is asked again later, with *ask_again*.
         """
-        sent = [] if self.unchecked_since is None else self.state.list_synced_since(self.unchecked_since)
-        deleted = self._deleted_folders([*entries, *sent])
-        if self.unchecked_since is not None:
+        to_ask = self._unchecked_to_ask()
+        with self.state.lock:
+            sent = self._entries_on_icloud(to_ask)
+        deleted, unsure = self._deleted_folders(
+            [entry["path"] for entry in entries] + [entry["synced_path"] or "/" for entry in [*entries, *sent]], ask_again
+        )
+        unsure = tuple((folder["synced_path"] or folder["path"]) + "/" for folder in unsure)
+        with self.state.lock:
             for folder in deleted:
-                self.state.send_again(folder["path"], self.unchecked_since)
-            self.unchecked_since = None
+                self._send_unchecked_again(folder)
+            unchecked = {entry["remote_drivewsid"] for entry in sent if entry["synced_path"].startswith(unsure)}
+            for remote_id in to_ask:
+                if remote_id in unchecked:
+                    ask_at = min((ask_at for _failures, ask_at in self.unanswered.values()), default=0)
+                    self.sent_unchecked[remote_id]["ask_at"] = ask_at
+                else:
+                    del self.sent_unchecked[remote_id]
         found = {folder["remote_drivewsid"] for folder in deleted}
         if found - self.folders_found_deleted:
             self.request_remote_refresh()
@@ -4088,10 +4149,13 @@ class ICloudSyncEngine:
                 left.append(entry)
         return left
 
-    def _deleted_folders(self, entries):
-        """Return the folders that *entries* are in, here or on iCloud, and that are in iCloud's trash."""
-        places = {os.path.dirname(place) for entry in entries for place in (entry["path"], entry["synced_path"] or "/")}
-        folders = {}
+    def _deleted_folders(self, paths, ask_again):
+        """Find the folders that *paths* are in, here or on iCloud.
+
+        Returns those that are in iCloud's trash, and those for which that
+        isn't known (see _ask_if_deleted()).
+        """
+        places, folders = set(map(os.path.dirname, paths)), {}
         while places:
             places = places - {"/"}
             for place in places:
@@ -4099,32 +4163,95 @@ class ICloudSyncEngine:
                     if folder and folder["remote_drivewsid"]:
                         folders[folder["remote_drivewsid"]] = folder
             places = {os.path.dirname(place) for place in places}
-        _answers, in_trash = self._look_up([self._node_from_entry(folder) for folder in folders.values()])
-        return [folder for remote_id, folder in folders.items() if remote_id in in_trash]
+        for remote_id in self.unanswered if ask_again else ():
+            folder = self.state.get_entry_by_remote_id(remote_id)
+            if folder:
+                folders[remote_id] = folder
+        _answers, in_trash, unsure = self._look_up(
+            [self._node_from_entry(folder) for folder in folders.values()],
+            lambda nodes: self._ask_if_deleted(nodes, ask_again),
+        )
+        return [[folder for remote_id, folder in folders.items() if remote_id in ids] for ids in (in_trash, unsure)]
 
-    def _look_up(self, nodes):
-        """Ask iCloud about *nodes* and all the folders above them, wherever they are by now.
+    def _look_up(self, nodes, ask):
+        """Ask iCloud about *nodes* and all the folders above them, wherever they are by now, with *ask*.
 
-        Returns {drivewsid: its answer} and the ids of those in iCloud's trash:
-        only what was deleted itself says so, not what is in a deleted folder.
+        Returns {drivewsid: its answer}; the ids of those in iCloud's trash:
+        only what was deleted itself says so, not what is in a deleted folder;
+        and the ids for which that isn't known, as *ask* left one out.
         """
-        answers, wanted = {}, nodes
-        while wanted:
-            for start in range(0, len(wanted), self.FOLDERS_PER_REQUEST):
-                some = wanted[start:start + self.FOLDERS_PER_REQUEST]
-                answers.update(dict.fromkeys((node.data["drivewsid"] for node in some), {}))
-                answers.update(self._request_folders(some))
+        answers, asked = {}, set()
+        while nodes:
+            asked.update(node.data["drivewsid"] for node in nodes)
+            for start in range(0, len(nodes), self.FOLDERS_PER_REQUEST):
+                answers.update(ask(nodes[start:start + self.FOLDERS_PER_REQUEST]))
             above = {data.get("parentId") for data in answers.values()} - {None, ROOT_DRIVEWSID, TRASH_PARENT_ID}
-            wanted = [DriveNode(self.drive, {"drivewsid": remote_id}) for remote_id in above - set(answers)]
+            nodes = [DriveNode(self.drive, {"drivewsid": remote_id}) for remote_id in above - asked]
 
-        def is_deleted(remote_id):
+        def top(remote_id):
             seen = set()
             while remote_id in answers and remote_id not in seen:
                 seen.add(remote_id)
                 remote_id = answers[remote_id].get("parentId")
-            return remote_id == TRASH_PARENT_ID
+            return remote_id
 
-        return answers, {remote_id for remote_id in answers if is_deleted(remote_id)}
+        tops = {remote_id: top(remote_id) for remote_id in asked}
+        return (
+            answers,
+            {remote_id for remote_id in asked if tops[remote_id] == TRASH_PARENT_ID},
+            {remote_id for remote_id in asked if tops[remote_id] in asked - set(answers)},
+        )
+
+    def _ask(self, nodes):
+        """Like _request_folders(), with {} for each one that iCloud doesn't know."""
+        return {**{node.data["drivewsid"]: {} for node in nodes}, **self._request_folders(nodes)}
+
+    def _ask_if_deleted(self, nodes, ask_again):
+        """Like _ask(), but leave out folders that iCloud gives no answer about, however it fails.
+
+        One of them makes the request for all fail, so they are asked about one
+        at a time then. Those without an answer are only asked about again with
+        *ask_again*, and after a longer wait each time. Raises if iCloud can't
+        be reached at all, or refuses the session.
+        """
+        first = [node for node in nodes if node.data["drivewsid"] not in self.unanswered]
+        waiting = [first] if first else []
+        if ask_again:
+            waiting += [
+                [node] for node in nodes
+                if time.monotonic() >= self.unanswered.get(node.data["drivewsid"], (0, math.inf))[1]
+            ]
+        answers = {}
+        while waiting and not self.requests_pause.is_on():
+            some = waiting.pop(0)
+            try:
+                answers.update(self._ask(some))
+            except Exception as exc:
+                category = self._note_api_error(exc, "folder check")
+                if category in ("auth", "terms", "environment"):
+                    raise
+                if category == "network":
+                    self._ask([DriveNode(self.drive, {"drivewsid": ROOT_DRIVEWSID})])  # Raises if it isn't about these.
+                if len(some) > 1 and category != "throttled":
+                    waiting = [[node] for node in some] + waiting
+                    continue
+                for node in some:
+                    self._note_unanswered(node.data["drivewsid"], exc)
+            else:
+                for node in some:
+                    self.unanswered.pop(node.data["drivewsid"], None)
+        return answers
+
+    def _note_unanswered(self, remote_id, exc):
+        failures = self.unanswered.get(remote_id, (0, 0))[0] + 1
+        wait = min(self.UPLOAD_RETRY_SECONDS * 2 ** (failures - 1), self.UPLOAD_RETRY_LIMIT_SECONDS)
+        self.unanswered[remote_id] = (failures, time.monotonic() + wait)
+        folder = self.state.get_entry_by_remote_id(remote_id)
+        self.logger.warning(
+            "Could not ask iCloud whether the folder %s was deleted (%s): changes in it are sent anyway",
+            folder["path"] if folder else remote_id,
+            _error_summary(exc),
+        )
 
     def _send_entries(self, dirty_entries):
         # What is in a folder is deleted before the folder.
@@ -4169,7 +4296,7 @@ class ICloudSyncEngine:
 
     def _stop_pass(self, entry=None):
         """Say whether the upload pass has to stop, before *entry* if that is given."""
-        if self.auth_expired_since is None and not self._is_throttled() and not self.upload_pass_stopped:
+        if self.auth_expired_since is None and not self.requests_pause.is_on() and not self.upload_pass_stopped:
             return False
         if entry:
             self._log_sync("dirty-scan-paused", level=logging.DEBUG, path=entry["path"])
@@ -4194,7 +4321,7 @@ class ICloudSyncEngine:
             path = entry["synced_path"] or path
         category = self._note_api_error(exc, op, path)
         self.logger.error(message, path, exc)
-        if category in ("auth", "terms", "throttled"):
+        if category in ("auth", "terms"):
             return  # That stops the pass.
         current = self.state.get_entry(entry["path"])
         if entry["remote_drivewsid"]:
@@ -4203,19 +4330,19 @@ class ICloudSyncEngine:
             return
         key, state = self._upload_key(current), self._upload_state(current)
         known = self.failed_uploads.get(key)
-        failures = known["failures"] if known and known["state"] == state else 0
-        wait, not_in_pass = 0, self.upload_pass
-        if category == "network":
-            # Not its fault, unless it is so big that it always takes too long,
-            # so let others go first in the next pass.
+        failures, wait = known["failures"] if known and known["state"] == state else 0, 0
+        # Most likely not its fault, but it may be so big that it always takes
+        # too long, for example. So the others go first in the next pass.
+        put_off = category in ("network", "throttled")
+        if put_off:
             self.upload_pass_stopped = True
-            not_in_pass += 1
         else:
             failures += 1
             if failures > 1:
                 wait = min(self.UPLOAD_RETRY_SECONDS * 2 ** (failures - 2), self.UPLOAD_RETRY_LIMIT_SECONDS)
         self.failed_uploads[key] = {
-            "state": state, "failures": failures, "until": time.monotonic() + wait, "not_in_pass": not_in_pass,
+            "state": state, "failures": failures, "until": time.monotonic() + wait,
+            "pass": self.upload_pass, "put_off": put_off,
         }
 
     def _is_waiting(self, entry):
@@ -4224,21 +4351,8 @@ class ICloudSyncEngine:
         return (
             failed is not None
             and failed["state"] == self._upload_state(entry)
-            and (time.monotonic() < failed["until"] or self.upload_pass <= failed["not_in_pass"])
+            and (failed["put_off"] or failed["pass"] == self.upload_pass or time.monotonic() < failed["until"])
         )
-
-    def _without_failed(self, entries):
-        """Begin an upload pass; return those of *entries* that are to be sent in it."""
-        self.upload_pass += 1
-        keys = {self._upload_key(entry) for entry in entries}
-        self.failed_uploads = {key: failed for key, failed in self.failed_uploads.items() if key in keys}
-        entries = [entry for entry in entries if entry["tombstone"] or not self._is_unfinished(entry["path"])]
-        ready = [entry for entry in entries if not self._is_waiting(entry)]
-        if not ready:  # There are no others to go first.
-            for failed in self.failed_uploads.values():
-                failed["not_in_pass"] = 0
-            ready = [entry for entry in entries if not self._is_waiting(entry)]
-        return ready
 
     def _moves_first(self, entries):
         """Put what was moved before others, each after the one that has its new name on iCloud.
@@ -4478,8 +4592,9 @@ class ICloudSyncEngine:
     def _sync_file(self, entry):
         if self._is_unfinished(entry["path"]):
             return
-        if entry["path"] in self.writing:
-            self.writing[entry["path"]] = (time.monotonic(), time.monotonic())
+        written = self.writing.get(entry["path"])
+        if written:  # The next limit begins now, but nothing is being written by this.
+            self.writing[entry["path"]] = (time.monotonic(), written[1])
         with self._syncing(entry["path"], entry["remote_drivewsid"]) as sent:
             self._sync_file_now(entry, sent)
 
@@ -4583,6 +4698,7 @@ class ICloudSyncEngine:
                     latest = None  # Something else took its place, so it was deleted.
             if self._is_anothers(meta["remote_drivewsid"], latest):
                 raise RuntimeError("its name is still taken on iCloud")
+            self._note_sent(meta["remote_drivewsid"])
             if latest is None and not entry["remote_drivewsid"]:
                 if is_ours:
                     self._log_sync("deleted-while-sent", path=entry["path"])
@@ -4652,7 +4768,7 @@ class ICloudSyncEngine:
 
     def _moved_elsewhere(self, entry):
         """Return the iCloud item of *entry*, which isn't in its folder any more, and the folder it is in: None if deleted."""
-        answers, in_trash = self._look_up([self._node_from_entry(entry)])
+        answers, in_trash, _unsure = self._look_up([self._node_from_entry(entry)], self._ask)
         latest = answers[entry["remote_drivewsid"]]
         folder = latest.get("parentId")
         if not latest.get("etag") or entry["remote_drivewsid"] in in_trash or folder not in (ROOT_DRIVEWSID, *answers):
@@ -4692,7 +4808,8 @@ class ICloudSyncEngine:
         # This may download iCloud's version, so not while holding a lock. It
         # may also be what was uploaded before the file was saved again here.
         checksum = remote_checksum = None
-        if current.type == "file" and (entry["sent_sha256"] or meta["size"] == version[1]):
+        being_written = entry["path"] in self._being_written()
+        if current.type == "file" and (entry["sent_sha256"] or (meta["size"] == version[1] and not being_written)):
             checksum, remote_checksum = self.mirror.file_sha256(entry["path"]), self._remote_checksum(current)
         uploaded = remote_checksum is not None and remote_checksum in (checksum, entry["sent_sha256"])
         with self.apply_lock, self.state.lock:
@@ -4703,17 +4820,21 @@ class ICloudSyncEngine:
                 or not latest["dirty"]
                 or any(latest[key] != entry[key] for key in ("remote_drivewsid", "remote_etag"))
                 or self._is_anothers(meta["remote_drivewsid"], latest)
-                or entry["path"] in self._being_written()
             ):
-                return True  # Renamed, deleted, settled by a check or not ready: the next pass looks again.
+                return True  # Renamed, deleted or settled by a check: the next pass looks again.
             if uploaded:
                 # Most likely an upload of ours whose answer got lost.
+                self._note_sent(meta["remote_drivewsid"])
                 synced_path = self._beside(place, current.name)
                 if remote_checksum == checksum and self._file_version(entry["path"]) == version:
                     self.state.mark_clean(entry["path"], meta, checksum, synced_path)
                 else:
                     self.state.note_sent(entry["path"], meta, synced_path)
                 self._log_sync("file-already-uploaded", path=entry["path"])
+                return True
+            if entry["path"] in self._being_written():
+                # The rest would end up in iCloud's version.
+                self._log_sync("upload-postponed", path=entry["path"], reason="being-written")
                 return True
             if same_item and self._is_unchanged_here(latest):
                 self._refresh_moved_placeholder({**latest, "dirty": False}, {**meta, "path": place})
@@ -4933,6 +5054,7 @@ class ICloudSyncEngine:
             # It may have been renamed again here since that was sent.
             current = self.state.get_entry_by_remote_id(remote_drivewsid)
             if current:
+                self._note_sent(remote_drivewsid)
                 self.state.note_remote_moved(current["path"], old, new)
                 self.state.note_synced_now(current["path"])
                 if not current["tombstone"] and not self.state.is_in_place(current["path"], new):
@@ -5429,9 +5551,9 @@ class ICloudFS(Fuse):
         return False
 
     def _note_api_error(self, exc, op, path):
-        """Let the sync engine, if there is one, track session-wide iCloud failures."""
+        """Let the sync engine, if there is one, track session-wide iCloud failures. Here, only downloads fail."""
         if self.sync_engine is not None:
-            self.sync_engine._note_api_error(exc, op, path)
+            self.sync_engine._note_api_error(exc, op, path, is_download=True)
 
     def shutdown(self):
         self.stopping.set()
@@ -6477,6 +6599,8 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     fs.parse(errex=1)
     args = fs.cmdline[0]
     fs.config_path = args.config
+    # Or the kernel sends what a program writes in pieces of 4 KB, and recording each one takes far longer than writing it.
+    fs.fuse_args.add("big_writes")
 
     log_level = logging.DEBUG if args.debug else logging.INFO
     log_path = os.environ.get("ICLOUD_LOG_PATH", os.path.expanduser("~/.local/state/icloud-linux/icloud.log"))

@@ -450,6 +450,8 @@ def fake_lazy_unmount(mountpoint, logger, timeout=None):
 def fake_fuse_loop(self, *args, **kwargs):
     if self.fuse_args.modifiers.get("foreground"):
         note("foreground")
+    if "big_writes" in " ".join(self.fuse_args.assemble()):
+        note("big-writes")
     note("mounted")
     if scenario == "clean-stop":
         # Like a mount that is not busy: the lazy unmount ends the loop.
@@ -635,6 +637,7 @@ class MainTests(ChildProcessTestCase):
         masks = signal_masks(child.proc.pid)
         self.assertEqual(masks["SigBlk"], set(driver.CONTROL_SIGNALS))
         self.assertEqual(masks["SigCgt"], set(driver.CONTROL_SIGNALS))
+        self.assertTrue(os.path.exists(os.path.join(child.workdir, "big-writes")))
 
         run = subprocess.run(
             [sys.executable, os.path.join(HERE, "sync.py"), "--timeout", "30"],

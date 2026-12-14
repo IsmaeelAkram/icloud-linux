@@ -315,8 +315,8 @@ class DownloadSessionTests(SessionTestCase):
         resumed = threading.Event()
         note_api_error = self.engine._note_api_error
 
-        def note_then_recover(exc, op, path=None):
-            category = note_api_error(exc, op, path)
+        def note_then_recover(*args, **kwargs):
+            category = note_api_error(*args, **kwargs)
             self.bring_session_back(resumed)
             return category
 
