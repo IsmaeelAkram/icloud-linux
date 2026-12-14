@@ -519,6 +519,18 @@ class OpenedFolderTests(FolderTestCase):
             self.engine.folder_listed_at.update(dict.fromkeys(paths, time.monotonic()))
         self.assertLessEqual(taken, self.engine.OPENED_FOLDER_LIMIT + self.engine.ACTIVE_FOLDER_LIMIT)
 
+    def test_check_is_reported_for_opened_folders_only(self):
+        self.engine.note_folder_opened("/a")
+        self.engine.note_folder_opened("/b")
+        self.take()
+        check = self.engine.folder_check
+        self.assertEqual((check["path"], check["count"], check["state"]), ("/b", 2, "checking"))
+        self.engine._end_folder_check("checked")
+        self.assertEqual(self.engine.folder_check["state"], "checked")
+        self.engine.folder_listed_at.clear()
+        self.assertEqual(len(self.take()), 2)  # Still active: checked again, quietly.
+        self.assertEqual(self.engine.folder_check["state"], "checked")
+
     def test_ignored_when_not_wanted(self):
         self.engine.sync_paths = ["/wanted"]
         self.engine.note_folder_opened("/other")
@@ -623,4 +635,7 @@ class OpenedFolderTests(FolderTestCase):
         while not self.paths() and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertEqual(self.paths(), ["/new.md"])
+        while self.engine.folder_check["state"] == "checking" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual((self.engine.folder_check["path"], self.engine.folder_check["state"]), ("/", "checked"))
         self.assertTrue(os.path.exists(self.mirror.local_path("/new.md")))
