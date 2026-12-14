@@ -67,11 +67,30 @@ class ChangedDuringItsUploadTests(UploadTestCase):
         self.during_the_upload(replace)
         self.assert_everywhere({"/a": b"second", "/a~": b"first"})
 
+    def test_other_files_in_the_folder_are_not_looked_up(self):
+        self.engine.revalidate_on_open = True
+        self.have("/A/", *["/A/%d" % number for number in range(40)])
+        self.write("/A/new", b"new")
+        with patch.object(self.state, "get_entry_by_remote_id", wraps=self.state.get_entry_by_remote_id) as looked_up:
+            self.engine.sync_dirty_entries()
+        self.assertLess(looked_up.call_count, 20)
+
     def test_new_file_saved_again(self):
         self.write("/a", b"first")
         self.during_the_upload(lambda: self.write("/a", b"second"))
         self.assert_everywhere({"/a": b"second"})
         self.assertEqual(self.uploads(), ["/a"])
+
+    def test_edited_file_saved_again_with_its_old_size_and_time(self):
+        def save(body):
+            self.write("/a", body)
+            self.fs.utime("/a", (1000, 1000))
+
+        self.have("/a")
+        save(b"first ")
+        self.during_the_upload(lambda: save(b"second"))
+        self.assertNotEqual(self.state.list_dirty_entries(), [])
+        self.assert_everywhere({"/a": b"second"})
 
     def test_new_file_deleted(self):
         for delete in (self.remove, self.trash):

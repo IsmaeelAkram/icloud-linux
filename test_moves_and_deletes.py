@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock
 
 import test_driver
-from driver import ROOT_DRIVEWSID, TRASH_PARENT_ID
+from driver import ROOT_DRIVEWSID, TRASH_PARENT_ID, is_desktop_trash_path
 from pyicloud.services.drive import DriveNode
 
 
@@ -157,7 +157,7 @@ class CloudTestCase(test_driver.DesktopTestCase):
 
     def write(self, path, body):
         if not self.mirror.exists(path):
-            self.assertEqual(self.fs.create(path, 0o644), 0)
+            self.assertEqual(self.fs.create(path, os.O_CREAT | os.O_WRONLY), 0)
         self.assertEqual(self.fs.truncate(path, 0), 0)
         self.assertEqual(self.fs.write(path, body, 0), len(body))
         self.assertEqual(self.fs.release(path, os.O_WRONLY), 0)
@@ -346,6 +346,28 @@ class ReusedNameTests(CloudTestCase):
         self.assertEqual(self.local(), before)
         self.assert_everywhere({"/B": None, "/B/x": b"/B/x", "/B/y": b"/B/y", "/f": b"/f"})
 
+    def test_trashing_or_undoing_that_cannot_be_recorded_is_undone(self):
+        def fails(action, *args):
+            before, entries = self.local(), self.state.list_entries()
+            self.state.conn.execute(
+                "CREATE TRIGGER full BEFORE INSERT ON pending_ops WHEN NEW.path LIKE '%B%' BEGIN SELECT RAISE(FAIL, 'disk full'); END"
+            )
+            self.assertEqual(self.fs.rename(*args), -errno.EIO)
+            self.state.conn.execute("DROP TRIGGER full")
+            self.assertEqual((self.local(), self.state.list_entries()), (before, entries))
+            action(args[0] if is_desktop_trash_path(args[1]) else args[1])
+
+        in_trash = self.TRASH + "/files/B"
+        self.write("/B/new", b"new")
+        self.rename("/f", "/B/f")  # Trashing the folder sends its delete and that of this file.
+        fails(self.trash, "/B", in_trash)
+        self.engine.sync_dirty_entries()
+        fails(self.undo, in_trash, "/B")
+        self.assert_everywhere({
+            "/A": None, "/A/old": b"/A/old", "/A/x": b"/A/x",
+            "/B": None, "/B/f": b"/f", "/B/new": b"new", "/B/x": b"/B/x", "/B/y": b"/B/y",
+        })
+
     def test_folder_created_again(self):
         for delete in self.deletes():
             delete("/A")
@@ -390,6 +412,20 @@ class ReusedNameTests(CloudTestCase):
         self.rename("/A", self.TRASH + "/files/A.2")
         self.undo("/A")
         self.assert_everywhere({"/A": None, "/A/old": b"/A/old", "/A/x": b"/A/x", "/f": b"/f"})
+
+    def test_long_name_used_again(self):
+        rename_items = self.cloud.rename_items
+        self.cloud.rename_items = lambda remote_id, etag, name: (
+            rename_items(remote_id, etag, name) if len(name.encode()) < 256 else {"items": [{"status": "UNKNOWN"}]}
+        )
+        name = "/" + "\u3042" * 80
+        self.have(name + "/", name + "/x")
+        self.rename(name + "/x", "/x")
+        self.remove(name)
+        self.fs.mkdir(name, 0o755)
+        self.rename("/x", name + "/x")
+        before = self.local()
+        self.assert_everywhere(before)
 
     def test_undone_after_its_name_was_used_again(self):
         self.trash("/A")
@@ -668,7 +704,7 @@ class EmptiedFolderTests(CloudTestCase):
                 self.rename("/A/sub", "/A/" + name) if name != "sub" else None
                 self.engine.sync_dirty_entries()
                 self.rename("/A/" + name, "/tmp")
-                self.trash("/A")
+                self.rename("/A", "%s/files/A.%s" % (self.TRASH, name))
                 self.rename("/tmp", "/A")
                 self.assert_everywhere({"/A": None, "/A/z": b"/A/sub/z", "/B": None}, passes=3)
                 self.remove("/A")
@@ -920,6 +956,99 @@ class TouchedFolderTests(CloudTestCase):
                 self.engine.sync_dirty_entries()
                 self.assertEqual(self.state.list_dirty_entries(), [])
                 self.assert_nothing_was_sent_twice()
+
+
+class RenamedOverTests(CloudTestCase):
+    """What programs such as mv rename over something else must not delete that, unless it is a file or empty."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/old", "/D/", "/D/A/", "/D/A/two")
+        self.trash("/A")
+        self.in_trash = self.TRASH + "/files/A"
+
+    def test_folder_from_the_trash(self):
+        self.engine.sync_dirty_entries()
+        self.fs.mkdir("/A", 0o755)
+        self.write("/A/new", b"unsent")
+        self.assertEqual(self.fs.rename(self.in_trash, "/A"), -errno.ENOTEMPTY)
+        self.assertEqual(self.mirror.read(self.in_trash + "/old", 10, 0), b"/A/old")
+        self.assert_everywhere({"/A": None, "/A/new": b"unsent", "/D": None, "/D/A": None, "/D/A/two": b"/D/A/two"})
+
+    def test_folder_into_the_trash(self):
+        self.assertEqual(self.fs.rename("/D/A", self.in_trash), -errno.ENOTEMPTY)
+        self.assertEqual(self.mirror.listdir(self.in_trash), ["old"])
+        self.assert_everywhere({"/D": None, "/D/A": None, "/D/A/two": b"/D/A/two"})
+
+    def test_inside_the_trash(self):
+        self.fs.mkdir(self.TRASH + "/files/B", 0o755)
+        self.assertEqual(self.fs.rename(self.TRASH + "/files/B", self.in_trash), -errno.ENOTEMPTY)
+        self.assertEqual(self.mirror.listdir(self.in_trash), ["old"])
+
+    def test_file_and_folder(self):
+        self.write("/f", b"f")
+        self.assertEqual(self.fs.rename("/f", self.in_trash), -errno.EISDIR)
+        self.assertEqual(self.fs.rename(self.in_trash, "/f"), -errno.ENOTDIR)
+        self.assertEqual((self.mirror.read("/f", 10, 0), self.mirror.listdir(self.in_trash)), (b"f", ["old"]))
+
+    def test_empty_folder_and_file_may_be_replaced(self):
+        self.fs.mkdir("/A", 0o755)
+        self.rename(self.in_trash, "/A")
+        self.write("/f", b"f")
+        self.write(self.TRASH + "/files/f", b"trashed")
+        self.rename(self.TRASH + "/files/f", "/f")
+        self.assertEqual((self.mirror.listdir("/A"), self.mirror.read("/f", 10, 0)), (["old"], b"trashed"))
+
+
+class OneTransactionTests(CloudTestCase):
+    """Other programs wait while a folder changes, so that must not take a disk transaction for each file in it."""
+
+    def commits_for(self, action):
+        commits = []
+        real, self.state.conn = self.state.conn, Mock(wraps=self.state.conn)
+        self.state.conn.commit = lambda: commits.append(real.commit())
+        self.state.conn.__enter__ = lambda _: real.__enter__()
+        self.state.conn.__exit__ = lambda _, *error: commits.append(real.__exit__(*error))
+        try:
+            action()
+        finally:
+            self.state.conn = real
+        return len(commits)
+
+    def test_folder_with_many_files(self):
+        self.have("/A/", *["/A/%d" % number for number in range(30)])
+        self.assertLess(self.commits_for(lambda: self.trash("/A")), 5)
+        self.engine.sync_dirty_entries()
+        self.assertLess(self.commits_for(lambda: self.undo("/A")), 5)
+        self.assertLess(self.commits_for(lambda: self.engine._resolve_conflict(self.state.get_entry("/A"))), 5)
+
+
+class ManyDeletesTests(CloudTestCase):
+    """A large folder is deleted and created again before the deletes are sent."""
+
+    def test_queries_do_not_go_through_all_of_them(self):
+        self.have("/A/", "/A/x", "/B/", "/B/y")
+        self.remove("/A")
+        scans = []
+        execute = self.state.conn.execute
+
+        def explain(query, arguments=()):
+            if "PRAGMA" not in query and "UPDATE pending_ops" not in query:
+                plan = execute("EXPLAIN QUERY PLAN " + query, arguments).fetchall()
+                scans.extend(query for step in plan if step[3].startswith("SCAN") or "idx_entries_dirty" in step[3])
+            return execute(query, arguments)
+
+        connection = Mock(wraps=self.state.conn, execute=explain)
+        real, self.state.conn = self.state.conn, connection
+        self.addCleanup(setattr, self.state, "conn", real)
+
+        self.fs.mkdir("/A", 0o755)
+        self.write("/A/x", b"new")
+        self.trash("/B")
+        for entry in self.state.list_entries():
+            if entry["tombstone"]:
+                self.state.finish_delete(entry)
+        self.assertEqual([query for query in scans if "ORDER BY path" not in query], [])
 
 
 if __name__ == "__main__":

@@ -180,6 +180,52 @@ class InterruptedChangeTests(StartupTestCase):
                 self.remove(copy)
                 self.assert_everywhere({})
 
+    def test_renames(self):
+        files = {"/A": None, "/A/a": b"/A/a", "/A/new": b"new"}
+
+        def rename_here():
+            self.fs.rename("/A", "/B")
+
+        def rename_on_icloud():
+            self.cloud.items[self.cloud.find("/A")]["name"] = "B"
+            self.check()
+
+        def conflict():
+            self.engine._resolve_conflict(self.state.get_entry("/A"))
+
+        for what, action, name in (
+            ("here", rename_here, "rename_tree"),
+            ("on iCloud", rename_on_icloud, "rename_tree"),
+            ("to a conflict copy", conflict, "detach_subtree_as_conflict"),
+            ("to the trash", lambda: self.trash("/A"), "remove_subtree"),
+            ("back from the trash", lambda: self.undo("/A"), "upsert_entry"),
+        ):
+            with self.subTest(what=what):
+                self.have("/A/", "/A/a")
+                self.write("/A/new", b"new")
+                if what.startswith("back"):
+                    self.trash("/A")
+                with patch.object(self.state, name, side_effect=SystemExit), self.assertRaises(SystemExit):
+                    action()
+                self.restart()
+                if what.startswith("back"):
+                    self.assertEqual(sorted(self.mirror.listdir(self.TRASH + "/files/A")), ["a", "new"])
+                    continue
+                self.assertEqual(self.local(), files)
+                self.engine.sync_dirty_entries()
+                self.crawl()
+                self.crawl()
+                place = "/B" if what == "on iCloud" else "/A"
+                self.assert_everywhere({place + path[2:]: body for path, body in files.items()})
+                self.remove(place)
+                self.assert_everywhere({})
+
+    def test_finished_rename_is_not_undone(self):
+        self.have("/a")
+        self.rename("/a", "/b")
+        self.restart()
+        self.assert_everywhere({"/b": b"/a"})
+
     def test_changed_and_excluded_since(self):
         self.have("/Big/", "/Big/a")
         self.mirror.write("/Big/a", b"changed", 0)

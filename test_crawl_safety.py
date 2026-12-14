@@ -828,10 +828,13 @@ class RemoteFolderDeletionTests(EngineTestCase):
         self.assertIn("Deleted both locally and remotely: /Z", self.messages(logs, "INFO"))
 
     def test_folder_synced_during_the_crawl_keeps_its_remote_identity(self):
-        # Created remotely by the upload pass after the crawl listed the root.
-        self.add_local_entry("/S", "folder", "folder-s", last_synced_at=int(time.time()) + 3600)
-        self.add_local_entry("/S/new.txt", "file", None, dirty=True)
-        self.set_remote_root()
+        def create_folder(*_args):
+            # The upload pass does, after the crawl listed the root.
+            self.add_local_entry("/S", "folder", "folder-s", last_synced_at=int(time.time()))
+            self.add_local_entry("/S/new.txt", "file", None, dirty=True)
+            return []
+
+        self.set_remote_root().get_children.side_effect = create_folder
 
         with self.assertLogs(self.logger, level="DEBUG") as logs:
             self.run_refresh()

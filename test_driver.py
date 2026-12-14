@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 from driver import ICloudFS, ICloudSyncEngine, LocalMirror, SyncState, is_desktop_trash_path, path_allowed
 from pyicloud.exceptions import PyiCloudAPIResponseException, PyiCloudFailedLoginException
@@ -329,7 +329,7 @@ class OfflineCacheModeTests(unittest.TestCase):
         self.assertEqual(file_attrs.st_size, 5)
 
     def test_writes_are_denied_without_session(self):
-        self.assertEqual(self.fs.create("/offline.txt", 0o644), -errno.EACCES)
+        self.assertEqual(self.fs.create("/offline.txt", os.O_CREAT | os.O_WRONLY), -errno.EACCES)
 
 
 class RemoteSnapshotRaceTests(unittest.TestCase):
@@ -862,7 +862,7 @@ class RevalidateOnOpenTests(unittest.TestCase):
 
         self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
 
-        self.engine._refresh_child_meta.assert_called_once_with("/docs", "a.txt")
+        self.engine._refresh_child_meta.assert_called_once_with("/docs", "a.txt", find=ANY)
         self.assertEqual(self.fs.read(self.PATH, 100, 0), b"new")
         entry = self.state.get_entry(self.PATH)
         self.assertTrue(entry["hydrated"])
@@ -898,7 +898,7 @@ class RevalidateOnOpenTests(unittest.TestCase):
     def test_metadata_timeout_serves_cached_copy(self):
         release = threading.Event()
 
-        def hang(*_args):
+        def hang(*_args, **_kwargs):
             release.wait(5)
             return self._remote(etag="etag-2")
 
@@ -927,7 +927,7 @@ class RevalidateOnOpenTests(unittest.TestCase):
         answer = threading.Event()
         calls = []
 
-        def hang(_parent, name):
+        def hang(_parent, name, **_kwargs):
             calls.append(name)
             answer.wait(10)
             return self._remote()
@@ -1138,7 +1138,7 @@ class LocalDesktopTrashTests(DesktopTestCase):
 
     def test_trashinfo_files_are_written_locally(self):
         info = self.TRASH + "/info/a.txt.trashinfo"
-        self.assertEqual(self.fs.create(info, 0o600), 0)
+        self.assertEqual(self.fs.create(info, os.O_CREAT | os.O_WRONLY), 0)
         self.assertEqual(self.fs.write(info, b"[Trash Info]", 0), len(b"[Trash Info]"))
         self.assertEqual(self.fs.read(info, 100, 0), b"[Trash Info]")
         self.assertEqual(self._trash_entries(), [])
@@ -1399,7 +1399,7 @@ class LocalDesktopTrashTests(DesktopTestCase):
         self.fs.unlink("/a.txt")
 
         def create():
-            self.fs.create("/a.txt", 0o644)
+            self.fs.create("/a.txt", os.O_CREAT | os.O_WRONLY)
             self.fs.write("/a.txt", b"new", 0)
 
         self._send_delete(create)
@@ -1864,7 +1864,7 @@ class SavingFilesTests(DesktopTestCase):
 
     def _write(self, path, body):
         if not self.mirror.exists(path):
-            self.assertEqual(self.fs.create(path, 0o644), 0)
+            self.assertEqual(self.fs.create(path, os.O_CREAT | os.O_WRONLY), 0)
         self.assertEqual(self.fs.truncate(path, 0) or 0, 0)
         self.assertEqual(self.fs.write(path, body, 0), len(body))
         self.assertEqual(self.fs.release(path, os.O_WRONLY), 0)
@@ -2072,9 +2072,9 @@ class ICloudFSPathPolicyTests(unittest.TestCase):
 
     def test_allowed_mutations_are_accepted(self):
         self._add_entry("/allowed", entry_type="folder")
-        self.assertEqual(self.fs.create("/allowed/queued.txt", 0o644), 0)
+        self.assertEqual(self.fs.create("/allowed/queued.txt", os.O_CREAT | os.O_WRONLY), 0)
         self.assertEqual(self.fs.mkdir("/allowed/newdir", 0o755), 0)
-        self.assertEqual(self.fs.create("/allowed/newdir/file.txt", 0o644), 0)
+        self.assertEqual(self.fs.create("/allowed/newdir/file.txt", os.O_CREAT | os.O_WRONLY), 0)
         self.assertEqual(self.fs.write("/allowed/newdir/file.txt", b"hello", 0), 5)
         self.assertEqual(self.fs.truncate("/allowed/newdir/file.txt", 2), 0)
         self.assertEqual(
@@ -2094,7 +2094,7 @@ class ICloudFSPathPolicyTests(unittest.TestCase):
         entry_paths_before = [entry["path"] for entry in self.state.list_entries()]
 
         attempts = [
-            self.fs.create("/allowed/excluded/new.txt", 0o644),
+            self.fs.create("/allowed/excluded/new.txt", os.O_CREAT | os.O_WRONLY),
             self.fs.write("/outside/file.txt", b"changed", 0),
             self.fs.truncate("/allowed/excluded/file.txt", 0),
             self.fs.mkdir("/outside/newdir", 0o755),
