@@ -29,6 +29,8 @@ class FakeICloud:
     """
 
     service_root, _document_root, params = "https://drive", "https://docs", {}
+    # Not seen: whether answers to renames and moves have it apart from the name, as listings do, or not at all.
+    changes_have_extension = True
 
     def __init__(self):
         self.items = {
@@ -38,6 +40,9 @@ class FakeICloud:
         self.log = []  # What was done, as (what, path before it).
         self.refuse = set()  # Such changes are answered with UNKNOWN.
         self.serial = itertools.count(1)
+        self.token = 0  # The cookie has another one after each answer.
+        self.tokens = set()  # Those that uploads began with.
+        self.without_size = set()  # Ids of files that listings give no size of. Nobody has tried that with packages.
         self.clock = itertools.count(1767225600)  # When other devices save something; 2026-01-01.
 
     def add(self, path, body=None):
@@ -116,6 +121,8 @@ class FakeICloud:
                 data.update(name=base, extension=extension[1:])
             modified = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(item["mtime"]))
             data.update(size=len(item["body"]), dateModified=modified)
+            if remote_id in self.without_size:
+                del data["size"]
         return data
 
     def etag(self, remote_id):
@@ -150,7 +157,8 @@ class FakeICloud:
     def root(self):
         return DriveNode(self, self.get_node_data(ROOT_DRIVEWSID))
 
-    def post(self, url, json=None, files=None, **kwargs):
+    def post(self, url, json=None, files=None, params=None, **kwargs):
+        self.token += 1
         if files:  # The contents of a file, which change nothing yet. Here, they are their own checksum.
             body = next(iter(files.values())).read()
             answer = {"singleFile": {
@@ -158,6 +166,8 @@ class FakeICloud:
                 **({"receipt": "c"} if body else {}),
             }}
         elif url == self._document_root + "/ws/%s/update/documents" % ZONE:
+            if params["token"] not in self.tokens:
+                raise NotKnown("another token than the upload began with")
             answer = self.commit(json)
         elif url == self.service_root + "/retrieveItemDetailsInFolders":
             answer = self._list([item["drivewsid"] for item in json])
@@ -191,8 +201,9 @@ class FakeICloud:
         item = self.items[remote_id]
         return {"results": [{"status": {"status_code": 0, "error_message": "OK"}, "document": {
             "document_id": remote_id.split("::")[-1], "item_id": "i", "etag": self.etag(remote_id), "name": item["name"],
-            "size": len(body), "parent_id": item["parent"].split("::")[-1], "mtime": command["mtime"], "zone": ZONE,
-            "deleted": False, "type": "FILE",
+            "size": len(body), "mtime": command["mtime"], "zone": ZONE, "type": "FILE",
+            # It isn't known what it says about a file in the trash.
+            **({"parent_id": item["parent"].split("::")[-1], "deleted": False} if item["parent"] != TRASH_PARENT_ID else {}),
         }}]}
 
     @staticmethod
@@ -200,9 +211,11 @@ class FakeICloud:
         return {"results": [{"status": {"status_code": 5, "error_message": "full"}}]}
 
     def _get_token_from_cookie(self):
-        return {}
+        return {"token": self.token}
 
     def _get_upload_contentws_url(self, stream, zone, params):
+        self.token += 1
+        self.tokens.add(params["token"])
         return "new-%d" % next(self.serial), "https://content"
 
     def _raise_if_error(self, response):
@@ -221,7 +234,7 @@ class FakeICloud:
             if changes["parent"] not in (TRASH_PARENT_ID, *self.items):
                 return {"items": [{"status": "DESTINATION_ID_INVALID"}]}
             if etag != self.etag(remote_id):
-                return {"items": [{**self._data(remote_id), "status": "ETAG_CONFLICT"}]}
+                return self._changed(remote_id, "ETAG_CONFLICT")
             if item["parent"] == TRASH_PARENT_ID and (what == "move" or item["type"] == "FILE"):
                 raise NotKnown("moving or deleting what was deleted, with its current etag")
             if what == "move" and item["parent"] == changes["parent"]:
@@ -237,7 +250,13 @@ class FakeICloud:
             if what == "move":
                 self.items[parent]["structure"] += 1
         self.log.append((what, path))
-        return {"items": [{**self._data(remote_id), "status": "OK"}]}
+        return self._changed(remote_id, "OK")
+
+    def _changed(self, remote_id, status):
+        data = {**self._data(remote_id), "status": status}
+        if not self.changes_have_extension:
+            data.pop("extension", None)
+        return {"items": [data]}
 
     def move_items_to_trash(self, remote_id, etag):
         return self._change("trash", remote_id, etag, parent=TRASH_PARENT_ID)
@@ -276,6 +295,7 @@ class CloudTestCase(test_driver.DesktopTestCase):
         super().setUp()
         self.cloud = self.api.drive = FakeICloud()
         self.engine.UPLOAD_RETRY_SECONDS = 0  # The time passes between two passes.
+        self.engine.REPEAT_SECONDS = 0
 
     def have(self, *paths):
         """Put items on iCloud and sync them. Folders end with "/"; a file has its path as contents."""
@@ -606,6 +626,23 @@ class ReusedNameTests(CloudTestCase):
         self.crawl()
         self.assertEqual(self.local(), {"/f": b"theirs"})
         self.assert_everywhere({"/f": b"theirs"})
+
+    def test_delete_without_an_answer_is_sent_again(self):
+        expected = self.cloud.tree()
+        for answer in ({}, {"items": []}, {"items": [{}]}):
+            with self.subTest(answer=answer):
+                self.have("/gone")
+                self.remove("/gone")
+                with patch.object(self.cloud, "move_items_to_trash", Mock(return_value=answer)):
+                    self.engine.sync_dirty_entries()
+                self.assert_everywhere(expected)
+
+    def test_deleted_file_changed_elsewhere_comes_back_soon(self):
+        self.remove("/f")
+        self.cloud.change("/f", body=b"theirs")
+        self.assertFalse(self.engine.refresh_now_event.is_set())
+        self.engine.sync_dirty_entries()
+        self.assertTrue(self.engine.refresh_now_event.is_set())
 
 
 class KeptDeletesTests(CloudTestCase):

@@ -134,7 +134,7 @@ class AdapterTests(unittest.TestCase):
 class RetryTests(unittest.TestCase):
     """iCloud now and then answers a request with 503 and RETRY, which has nothing to do with how many there were."""
 
-    def send(self, *answers):
+    def send(self, *answers, path="/"):
         """Upload something, with these answers as (status, text); return the last one, the bodies sent and the waits."""
         answers, bodies = list(answers), []
 
@@ -149,7 +149,7 @@ class RetryTests(unittest.TestCase):
         session.trust_env = False
         session.mount("http://", ICloudAdapter())
         with patch("requests.adapters.HTTPAdapter.send", send), patch("driver.time.sleep") as sleep:
-            response = session.post("http://icloud.invalid/", files={"a": ("a", b"contents")})
+            response = session.post("http://icloud.invalid" + path, files={"a": ("a", b"contents")})
         return response, bodies, [call.args[0] for call in sleep.call_args_list]
 
     @staticmethod
@@ -166,6 +166,12 @@ class RetryTests(unittest.TestCase):
     def test_not_forever(self):
         response, bodies, _waits = self.send(*[self.hiccup()] * 3)
         self.assertEqual((response.status_code, response.json()["errorReason"], len(bodies)), (503, "RETRY", 3))
+
+    def test_not_if_that_may_do_harm(self):
+        """The engine looks first whether iCloud did it nonetheless."""
+        for path in ("/renameItems?a=b", "/ws/com.apple.CloudDocs/update/documents"):
+            response, bodies, waits = self.send(self.hiccup(), (200, "done"), path=path)
+            self.assertEqual((response.status_code, len(bodies), waits), (503, 1, []))
 
     def test_throttled(self):
         for answer in (

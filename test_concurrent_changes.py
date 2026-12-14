@@ -360,7 +360,8 @@ class ChangedOnICloudDuringAnUploadTests(ConcurrencyTestCase):
     def upload_while(self, action):
         self.have("/a")
         self.write("/a", b"mine")
-        with patch.object(self.cloud, "_get_upload_contentws_url", lambda *args: (action(), "https://content")):
+        begin = self.cloud._get_upload_contentws_url
+        with patch.object(self.cloud, "_get_upload_contentws_url", lambda *args: (action(), begin(*args))[1]):
             self.engine.sync_dirty_entries()
 
     def test_changed(self):

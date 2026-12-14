@@ -775,9 +775,10 @@ class RemoteFolderDeletionTests(EngineTestCase):
         nodes = {}
         self.api.drive.root = FakeRemoteFolder("/", calls, nodes, drivewsid=driver.ROOT_DRIVEWSID)
         self.engine._node_from_entry = lambda entry: nodes[entry["remote_drivewsid"]]
+        self.engine._ask = lambda nodes: {node.data["drivewsid"]: {"parentId": driver.ROOT_DRIVEWSID} for node in nodes}
         self.engine._send_contents = lambda stream, zone: (None, stream.read())
-        self.engine._commit = lambda folder, entry, document_id, body: self.engine._node_to_meta(
-            folder.upload(os.path.basename(entry["path"]), body), entry["path"]
+        self.engine._commit = lambda folder, entry, contents: self.engine._node_to_meta(
+            folder.upload(os.path.basename(entry["path"]), contents[1]), entry["path"]
         )
 
         with self.assertLogs(self.logger, level="DEBUG") as logs:

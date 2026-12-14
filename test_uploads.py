@@ -14,6 +14,7 @@ import driver
 import sync
 import test_concurrent_changes
 from driver import TRASH_PARENT_ID, SyncState
+from test_moves_and_deletes import ZONE, FakeICloud
 from pyicloud.exceptions import PyiCloudAPIResponseException
 
 THEIRS = b"theirs, and longer"
@@ -175,12 +176,255 @@ class CheckedJustBeforeItIsReplacedTests(UploadTestCase):
         self.assertNotIn(b"mine", [item.get("body") for item in self.cloud.items.values()])
         self.assert_everywhere({"/A": None, "/A/B": None, "/A/B/a": b"mine"})
 
+    def test_folder_of_a_new_file_deleted(self):
+        expected = {}
+        for top, deleted in (("/A", "/A/sub"), ("/B", "/B")):
+            with self.subTest(deleted=deleted):
+                self.have(top + "/", top + "/sub/")
+                self.write(top + "/sub/new", b"mine")
+                self.while_contents_are_sent(lambda: self.delete_on_icloud(deleted))
+                self.assertNotIn(("upload", TRASH_PARENT_ID), [(what, path.split("/")[0]) for what, path in self.cloud.log])
+                expected.update({top: None, top + "/sub": None, top + "/sub/new": b"mine"})
+                self.assert_everywhere(expected)
+
+    def test_folder_of_a_new_file_found_deleted_by_a_check(self):
+        self.have("/A/")
+        self.write("/A/new", b"mine")
+        self.while_contents_are_sent(lambda: (self.delete_on_icloud("/A"), self.crawl()))
+        self.assertNotIn(b"mine", [item.get("body") for item in self.cloud.items.values()])
+        self.assert_everywhere({"/A": None, "/A/new": b"mine"})
+
+    def test_folder_deleted_after_one_answer_about_it_got_lost(self):
+        self.have("/A/", "/A/a")
+        for path in ("/A/a", "/A/new"):
+            with self.subTest(path=path):
+                mine = b"mine, at " + path.encode()
+                self.write(path, mine)
+                self.engine._note_unanswered(self.cloud.find("/A"), ConnectionError("lost"))
+                self.while_contents_are_sent(lambda: self.delete_on_icloud("/A"))
+                self.assertNotIn(mine, [item.get("body") for item in self.cloud.items.values()])
+                self.assertEqual(self.engine.unanswered, {})
+                self.assert_everywhere({"/A": None, path: mine})
+                self.remove(path)
+
     def test_moved(self):
         self.have("/A/", "/a")
         self.write("/a", b"mine")
         self.while_contents_are_sent(lambda: self.cloud.change("/a", parent=self.cloud.find("/A")))
         self.assert_everywhere({"/A": None, "/A/a": b"mine"})
         self.assertEqual(self.cloud.log, [("update", "/A/a")])
+
+
+    def test_deleted_just_before_the_new_contents_arrive(self):
+        """iCloud puts them in the file in its trash, which can only be seen afterwards."""
+        self.have("/D/", "/D/a", "/T/", "/b", "/c")
+        commit, details = self.cloud.commit, self.cloud.details
+
+        def delete_folder(path):
+            self.cloud.change(path, parent=self.cloud.find("/T"))
+            self.delete_on_icloud("/T")
+
+        for path, delete, answers_lost in (
+            ("/D/a", self.delete_on_icloud, 0), ("/b", self.delete_on_icloud, 2), ("/c", delete_folder, 0),
+        ):
+            with self.subTest(path=path):
+                def delete_first(command):
+                    self.cloud.commit = commit
+                    delete(path)
+                    self.cloud.details = answer
+                    return commit(command)
+
+                def answer(ids, lost=[None] * answers_lost):
+                    if lost:
+                        lost.pop()
+                        raise ConnectionError("lost")
+                    return details(ids)
+
+                self.write(path, b"mine")
+                self.cloud.commit = delete_first
+                self.engine.sync_dirty_entries()
+                self.engine.unanswered = {key: (1, 0) for key in self.engine.unanswered}  # Some time passes.
+                for sent in self.engine.sent_unchecked.values():
+                    sent["ask_at"] = 0
+                self.engine.sync_dirty_entries()
+                self.settle()
+                self.assertEqual(self.cloud.tree()[path], b"mine")
+
+    def test_moved_to_a_folder_without_an_answer(self):
+        """Nothing is asked when only that folder is left to ask about, as it may go on giving none."""
+        self.have("/A/", "/A/x", "/B/")
+        self.write("/A/x", b"mine")
+        folder, details = self.cloud.find("/B"), self.cloud.details
+        self.cloud.change("/A/x", parent=folder)
+        self.engine.unanswered = {folder: (2, float("inf"))}
+
+        def answer(ids):
+            if folder in ids:
+                raise ConnectionError("no answer")
+            return details(ids)
+
+        with patch.object(self.cloud, "details", answer):
+            self.engine.sync_dirty_entries()
+        self.engine.logger.error.assert_not_called()
+        self.assertEqual(self.cloud.tree()["/B/x"], b"mine")
+
+    def test_not_asked_again_at_once_after_no_answer(self):
+        """Not even if there was none about a folder either that nobody asks about any more."""
+        self.have("/D/", "/D/E/")
+        self.write("/D/E/new", b"mine")
+        self.engine.unanswered = {"FOLDER::gone": (1, 0)}
+        self.engine.UPLOAD_RETRY_SECONDS = 60
+        details, folder = self.cloud.details, self.cloud.find("/D")
+
+        def answer(ids):
+            if folder in ids:
+                raise ConnectionError("lost")
+            return details(ids)
+
+        def commit(command):
+            self.cloud.details = Mock(side_effect=answer)
+            return type(self.cloud).commit(self.cloud, command)
+
+        with patch.object(self.cloud, "commit", commit):
+            self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.tree(), {"/D": None, "/D/E": None, "/D/E/new": b"mine"})
+        self.assertEqual(len(self.engine.sent_unchecked), 1)
+        self.cloud.details.reset_mock()
+        for _ in range(5):
+            self.engine.requests_pause.until = 0
+            self.engine.sync_dirty_entries()
+        self.cloud.details.assert_not_called()
+
+    def test_folder_deleted_just_before_the_new_contents_arrive_and_renamed_here(self):
+        """The folder itself has something to upload then, too."""
+        self.have("/D/", "/D/a")
+        self.write("/D/a", b"mine")
+
+        def delete_first(command):
+            self.delete_on_icloud("/D")
+            self.cloud.details = Mock(side_effect=ConnectionError("lost"))
+            return type(self.cloud).commit(self.cloud, command)
+
+        with patch.object(self.cloud, "commit", delete_first):
+            self.engine.sync_dirty_entries()
+        self.cloud.details.assert_called()
+        del self.cloud.details
+        self.rename("/D", "/E")
+        self.crawl()
+        self.settle()
+        self.assertEqual(self.cloud.tree(), {"/E": None, "/E/a": b"mine"})
+
+
+class NoDetailsTests(UploadTestCase):
+    """iCloud may not give details of everything it lists: that doesn't mean it was deleted."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/D/", "/D/a", "/D/sub/", "/D/sub/b", "/E/", "/top")
+        self.expected = self.cloud.tree()
+
+    def each_way(self, *paths):
+        """Have iCloud leave *paths* out of its answers, and then answer 500 to all requests with one of them."""
+        details, ids = type(self.cloud).details, set()
+
+        def leave_out(remote_ids):
+            known = [remote_id for remote_id in remote_ids if remote_id not in ids]
+            return details(self.cloud, known) if known else {"items": []}
+
+        def fail(remote_ids):
+            if ids & set(remote_ids):
+                raise PyiCloudAPIResponseException("Authentication required for Account.", 500)
+            return details(self.cloud, remote_ids)
+
+        for way in (leave_out, fail):
+            with self.subTest(way=way.__name__):
+                ids.clear()
+                ids.update(self.cloud.find(path) for path in paths)
+                self.cloud.details = way
+                yield way.__name__.encode()
+
+    def test_saved(self):
+        for body in self.each_way("/D", "/D/a", "/top"):
+            self.cloud.log.clear()
+            for path in ("/D/a", "/D/new", "/top"):
+                self.write(path, body)
+                self.expected[path] = body
+            self.assert_everywhere(self.expected)
+            self.engine.logger.error.assert_not_called()
+            self.assertNotIn(("upload", "/D/a"), self.cloud.log)
+
+    def test_renamed(self):
+        for body in self.each_way("/D/a", "/E"):
+            self.cloud.log.clear()
+            new = "/" + body.decode()
+            self.rename("/D/a", new)
+            self.rename("/E", "/D/E")
+            kept = {path: self.expected[path] for path in self.expected if path not in ("/D/a", "/E")}
+            self.assert_everywhere({**kept, new: b"/D/a", "/D/E": None})
+            self.rename(new, "/D/a")
+            self.rename("/D/E", "/E")
+            self.assert_everywhere(self.expected)
+            self.assertNotIn("upload", [what for what, _path in self.cloud.log])
+
+    def test_deleted_on_icloud(self):
+        for body in self.each_way("/D/a", "/E"):
+            for path in ("/D/a", "/E/new", "/top"):
+                self.write(path, body)
+                self.expected[path] = body
+            for path in ("/D/a", "/E"):
+                self.delete_on_icloud(path)
+            del self.cloud.items[self.cloud.find("/top")]  # For good.
+            self.assert_everywhere(self.expected)
+
+    def test_folder_of_an_app(self):
+        self.cloud.items[self.cloud.find("/E")]["type"] = "APP_LIBRARY"
+        self.crawl()
+        for body in (b"one", b"two"):
+            for path in ("/E/new", "/D/a"):
+                self.write(path, body)
+                self.expected[path] = body
+            self.assert_everywhere(self.expected)
+        self.write("/E/new", b"three")
+        self.write("/E/newer", b"newer")
+        self.delete_on_icloud("/E")
+        self.assert_everywhere({**self.expected, "/E/new": b"three", "/E/newer": b"newer"})
+
+
+class SharedFolderTests(UploadTestCase):
+    """Ids of what somebody else shares look different, and downloading it takes the name of its owner."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/S/")
+        cloud = self.cloud
+        folder, self.file = ["%s_IN_SHARED_FOLDER::%s::shared" % (kind, ZONE) for kind in ("FOLDER", "FILE")]
+        cloud.items[folder] = cloud.items.pop(cloud.find("/S"))
+        item = cloud.items.pop(cloud.add("/S/a.txt", b"theirs"))
+        cloud.items[self.file] = item
+        data, get_file = cloud._data, cloud.get_file
+
+        def shared_data(remote_id):
+            shared = {"shareID": {"zone": "z"}, "owner": {"ownerRecordName": "_owner"}}
+            return {**data(remote_id), **(shared if remote_id in (folder, self.file) else {})}
+
+        def get_shared(document_id, owner_record_name=None, **kwargs):
+            if owner_record_name != "_owner":
+                raise PyiCloudAPIResponseException("Not Found", 404)
+            return get_file(document_id, **kwargs)
+
+        cloud._data, cloud.get_file = shared_data, get_shared
+        cloud.file_id = lambda document_id: self.file if document_id == "shared" else FakeICloud.file_id(document_id)
+        self.crawl()
+
+    def test_downloaded(self):
+        self.assertEqual(self.read("/S/a.txt"), b"theirs")
+
+    def test_changed_here_and_there(self):
+        self.write("/S/a.txt", b"mine")
+        self.cloud.change(self.file, body=THEIRS)
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.state.get_entry("/S/a.txt")["type"], "file")
+        self.assertEqual(self.read("/S/a.txt"), THEIRS)
 
 
 class RequestsTests(UploadTestCase):
@@ -212,14 +456,23 @@ class RequestsTests(UploadTestCase):
         return sent
 
     def test_no_more_than_needed(self):
-        self.have("/D/", "/D/a", "/D/b")
+        self.have("/D/", "/D/a", "/D/b", "/E/")
         upload, check = ["_get_upload_contentws_url", "content"], "retrieveItemDetails"
         self.assertEqual(
             self.requests(lambda: self.write("/D/a", b"new")), [check, *upload, check, "documents", check]
         )
         self.assertEqual(
-            self.requests(lambda: self.write("/D/new", b"new")), [check, "get_node_data", *upload, "documents", check]
+            self.requests(lambda: self.write("/D/new", b"new")),
+            [check, "get_node_data", *upload, check, "documents", check],
         )
+        self.assertEqual(
+            self.requests(lambda: self.rename("/D/new", "/D/renamed")), [check, check, "rename_items", check]
+        )
+        self.assertEqual(
+            self.requests(lambda: self.rename("/D/b", "/E/c")),
+            [check, check, "move_nodes_to_node", "rename_items", check],
+        )
+        self.assertEqual(self.requests(lambda: self.fs.utime("/E/c", (1, 1))), [check])
         self.assertEqual(self.requests(lambda: self.remove("/D/a")), [check, "move_items_to_trash"])
 
     def test_answer_is_recorded_like_a_listing(self):
@@ -233,6 +486,24 @@ class RequestsTests(UploadTestCase):
             self.crawl()
         write.assert_not_called()
         self.assertEqual(self.state.list_entries(), entries)
+
+    def test_renamed_elsewhere_after_it_was_saved_here(self):
+        """However iCloud writes the time of it, that is not a new version of its contents."""
+        data = self.cloud._data
+        for written in ("%sZ", "%s.000Z", "%s+00:00"):
+            with self.subTest(written=written):
+                self.cloud._data = lambda remote_id: {
+                    key: written % value.rstrip("Z") if key == "dateModified" else value
+                    for key, value in data(remote_id).items()
+                }
+                self.write("/a", b"new")
+                self.engine.sync_dirty_entries()
+                self.cloud.change("/a", name="b")
+                with patch.object(self.cloud, "get_file", side_effect=AssertionError("downloaded")):
+                    self.crawl()
+                    self.assertEqual(self.local(), {"/b": b"new"})
+                self.remove("/b")
+                self.settle()
 
     def test_listing_from_before_the_answer(self):
         """A folder listed while a file in it is being saved can still have the old version."""
@@ -266,6 +537,35 @@ class RequestsTests(UploadTestCase):
         self.engine.logger.error.assert_not_called()
         self.assertEqual(self.state.list_dirty_entries(), [])
         self.assert_everywhere({"/a": b"new", "/b": b"b"})
+
+
+class NotedAnswerTests(UploadTestCase):
+    """What an answer to a change says about the session, and what is logged."""
+
+    def test_each_change_shows_that_the_session_is_valid(self):
+        for prepare, change in (
+            (["/a"], lambda: self.remove("/a")), (["/b"], lambda: self.rename("/b", "/c")),
+            (["/d", "/D/"], lambda: self.rename("/d", "/D/d")), ([], lambda: self.fs.mkdir("/New", 0o755)),
+        ):
+            with self.subTest(prepare=prepare):
+                self.have(*prepare)
+                change()
+                self.engine.last_api_ok_at = None
+                with patch.object(self.engine, "_send_contents", Mock(side_effect=RuntimeError("500"))):
+                    self.engine.sync_dirty_entries()
+                self.assertIsNotNone(self.engine.last_api_ok_at)
+
+    def test_delete_in_a_deleted_folder_is_no_blocked_upload(self):
+        self.have("/A/", "/A/a", "/A/b")
+        self.remove("/A/a")
+        self.assertEqual(self.fs.mkdir("/A/a", 0o755), 0)  # The delete makes way for it.
+        self.write("/A/b", b"mine")
+        self.delete_on_icloud("/A")
+        self.engine.logger.log.reset_mock()
+        self.engine.sync_dirty_entries()
+        blocked = [str(call) for call in self.engine.logger.log.call_args_list if "upload-blocked" in str(call)]
+        self.assertEqual(len(blocked), 2, blocked)
+        self.assertNotIn(self.state.ASIDE_PREFIX, str(blocked))
 
 
 class SentMoveTests(UploadTestCase):
@@ -346,12 +646,103 @@ class SentMoveTests(UploadTestCase):
             "/dest": None, "/dest/g.txt": THEIRS, "/proj": None, "/proj/a.txt": b"/proj/a.txt",
         })
 
+    def test_only_renamed_or_moved(self):
+        """Its contents are not sent, nor downloaded for that, as another device may have new ones by then."""
+        self.have_placeholders("/p.txt")
+        for path, target, request in (
+            ("/f.txt", "/g.txt", "rename_items"), ("/proj/a.txt", "/a.txt", "move_nodes_to_node"),
+            ("/p.txt", "/dest/q.txt", "rename_items"),
+        ):
+            with self.subTest(target=target):
+                self.rename(path, target)
+                item = self.cloud.find(path)
+                send = getattr(self.cloud, request)
+
+                def change_after(*args):
+                    answer = send(*args)
+                    self.cloud.change(item, body=THEIRS)
+                    return answer
+
+                with patch.object(self.cloud, request, change_after), \
+                        patch.object(self.cloud, "get_file", side_effect=AssertionError):
+                    self.engine.sync_dirty_entries()
+                self.assertEqual(self.state.list_dirty_entries(), [])
+                self.assertEqual(self.cloud.tree()[target], THEIRS)
+        self.settle()
+        self.assertNotIn("update", [what for what, _path in self.cloud.log])
+
     def test_changed_on_icloud_just_before_it_is_renamed(self):
         """iCloud renames it all the same."""
         self.write("/f.txt", b"mine")
         self.rename("/f.txt", "/g.txt")
         self.act_before("rename_items", lambda: self.change_on_icloud("/f.txt"))
         self.assert_contents(b"mine", THEIRS, b"/proj/a.txt")
+
+    def test_moved_to_the_same_folder_by_another_device(self):
+        self.rename("/f.txt", "/dest/f.txt")
+        self.act_before("move_nodes_to_node", lambda: self.cloud.change("/f.txt", parent=self.cloud.find("/dest")))
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(self.cloud.log, [])
+        self.settle()
+
+    def test_answers_without_an_extension(self):
+        self.have("/README.txt", "/b.txt", "/c", "/d.txt")
+        self.cloud.changes_have_extension = False
+        self.rename("/README.txt", "/dest/README")
+        self.rename("/c", "/c.txt")
+        self.rename("/b.txt", "/dest/b.txt")
+        self.rename("/f.txt", "/g.txt")
+        self.remove("/d.txt")
+        expected = self.local()
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(self.cloud.tree(), expected)
+        self.assert_everywhere(expected)
+
+    def test_sent_again_after_a_503(self):
+        """Whether iCloud did it nonetheless isn't known. It might number names if it got some requests twice."""
+        def hiccup_once(name, done):
+            send = getattr(self.cloud, name)
+
+            def wrapped(*args):
+                setattr(self.cloud, name, send)
+                if done:
+                    send(*args)
+                raise PyiCloudAPIResponseException("RETRY", 503)
+
+            setattr(self.cloud, name, wrapped)
+
+        for done in (False, True):
+            for action, name in (
+                (lambda: self.rename("/f.txt", "/g.txt"), "rename_items"),
+                (lambda: self.write("/new.txt", b"new"), "commit"),
+                (lambda: self.write("/g.txt", b"changed"), "commit"),
+            ):
+                with self.subTest(done=done, name=name):
+                    action()
+                    hiccup_once(name, done)
+                    self.engine.sync_dirty_entries()
+                    self.assertFalse(self.engine.requests_pause.is_on())
+                    self.assertEqual(self.state.list_dirty_entries(), [])
+                    self.settle()
+            self.assertIn("/new.txt", self.cloud.tree())
+            self.remove("/new.txt")
+            self.rename("/g.txt", "/f.txt")
+            self.settle()
+
+    def test_new_file_changed_by_another_device_before_iclouds_answer(self):
+        def commit(command):
+            type(self.cloud).commit(self.cloud, command)
+            self.cloud.change("/new.txt", body=THEIRS)
+            raise PyiCloudAPIResponseException("RETRY", 503)
+
+        self.write("/new.txt", b"new")
+        with patch.object(self.cloud, "commit", commit):
+            self.engine.sync_dirty_entries()
+        self.settle()
+        self.assertEqual(self.cloud.tree()["/new.txt"], THEIRS)
+        self.assertEqual(self.read("/new.txt"), THEIRS)
 
     def test_deleted_on_icloud(self):
         self.engine.request_remote_refresh = Mock()
@@ -529,6 +920,15 @@ class ChangedDuringItsUploadTests(UploadTestCase):
         self.assertEqual(self.crawl()["added"], 0)
         self.assert_everywhere({"/Trip": None, "/Trip/x": b"x"})
         self.assertEqual([what for what, path in self.cloud.log], ["mkdir", "rename", "upload"])
+
+    def test_new_folder_renamed_if_the_answer_has_no_status(self):
+        def create(parent, name):
+            type(self.cloud).create_folders(self.cloud, parent, name)
+            remote_id = self.cloud.find("/" + name)
+            return {"folders": [{"drivewsid": remote_id, "name": name, "etag": self.cloud.etag(remote_id)}]}
+
+        self.cloud.create_folders = create
+        self.test_new_folder_renamed()
 
     def test_new_folder_deleted(self):
         self.fs.mkdir("/New Folder", 0o755)
@@ -983,7 +1383,6 @@ class RetryTests(UploadTestCase):
             self.passes(60)
         self.assertEqual(self.cloud.tree(), {"/other": b"/other", "/z": b"/z"})
 
-
     def always_throttled(self, *paths):
         """Have iCloud answer 503 to each upload, rename or delete of these."""
         refuse = PyiCloudAPIResponseException("no", 503)
@@ -1021,6 +1420,19 @@ class RetryTests(UploadTestCase):
 
     def test_sync_now_with_some_that_are_always_throttled(self):
         self.assert_others_are_sent(lambda: [self.engine.run_manual_sync() for _ in range(4)])
+
+    def test_many_that_are_always_throttled(self):
+        """The others wait for one of them in each pass, not for all in turn."""
+        bad = ["/bad%d" % number for number in range(10)]
+        self.always_throttled(*bad)
+        for path in bad:
+            self.write(path, b"bad")
+        self.passes(3600)
+        for number in range(5):
+            self.write("/good%d" % number, b"good")
+            self.passes(90)
+            self.assertIn("/good%d" % number, self.cloud.tree())
+            self.passes(600)
 
     def test_what_waited_is_sent_in_the_same_pass(self):
         """Offline, the first change stops each pass. Others need it: what is in a new folder, or the delete of an old one."""

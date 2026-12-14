@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import test_concurrent_changes
 from pyicloud.exceptions import PyiCloudAPIResponseException
-from requests.exceptions import ConnectTimeout
+from requests.exceptions import ConnectTimeout, ReadTimeout
 
 THEIRS = test_concurrent_changes.THEIRS
 
@@ -154,6 +154,37 @@ class ChangesInDeletedFolderTests(OtherDeviceTestCase):
                 self.engine.sync_dirty_entries()
             self.assertEqual(self.cloud.log, [])
             self.engine.request_remote_refresh.assert_called_once_with()
+
+    def test_no_answer_about_the_folder_once(self):
+        """Nothing is sent to it before iCloud was asked again, as a restart after that would lose it."""
+        self.now = time.monotonic()
+        for known in (False, True):
+            with self.subTest(known=known), patch("driver.time.monotonic", lambda: self.now):
+                self.engine.UPLOAD_RETRY_SECONDS = 60
+                self.write("/P/sub/new", b"mine")
+                self.write("/Work/a", b"changed")
+                self.delete_on_icloud("/P")
+                if known:
+                    self.engine.sync_dirty_entries()
+                details, folder = self.cloud.details, self.state.get_entry("/P")["remote_drivewsid"]
+
+                def answer(ids):
+                    if folder in ids:
+                        raise ReadTimeout("no answer")
+                    return details(ids)
+
+                self.cloud.log.clear()
+                with patch.object(self.cloud, "details", answer):
+                    self.engine.sync_dirty_entries()
+                    self.engine.sync_dirty_entries()
+                self.assertEqual(self.cloud.log, [] if known else [("update", "/Work/a")])
+                self.now += 61
+                self.engine.sync_dirty_entries()
+                self.assertNotIn("/P/sub/new", [path for _what, path in self.cloud.log])
+                self.settle()
+                self.assertEqual(self.cloud.tree()["/P/sub/new"], b"mine")
+                self.remove("/P/sub/new")
+                self.settle()
 
     def test_deleted_meanwhile(self):
         for change in self.each_change():
@@ -345,7 +376,7 @@ class FolderThatCannotBeListedTests(OtherDeviceTestCase):
 
 
 class DeletedInConflictCopyTests(OtherDeviceTestCase):
-    """A folder that was renamed here and on another device had something in it that was deleted here."""
+    """A folder was renamed here to a name that another device has used, and something in it was deleted here."""
 
     def setUp(self):
         super().setUp()
@@ -354,7 +385,7 @@ class DeletedInConflictCopyTests(OtherDeviceTestCase):
     def test_deleted_in_it(self):
         self.rename("/D", "/C")
         self.remove("/C/E")
-        self.move_on_icloud("/D", "/Z")
+        self.cloud.add("/C", THEIRS)
         self.crawl()
         self.settle()
         conflict_copy = next(path for path in self.local() if path.startswith("/C.local-conflict"))
@@ -364,10 +395,39 @@ class DeletedInConflictCopyTests(OtherDeviceTestCase):
         self.rename("/M", "/D/E/M")
         self.rename("/D", "/C")
         self.trash("/C/E")
-        self.move_on_icloud("/D", "/Z")
+        self.cloud.add("/C", THEIRS)
         self.crawl()
         self.settle()
         self.assertFalse([path for path in self.local() if path.endswith(("/M", "/M/f"))])
+
+
+class RenamedTwiceTests(OtherDeviceTestCase):
+    """A folder was renamed or moved here and on another device: the name and place that it got here are kept."""
+
+    def test_before_the_next_check_or_after_it(self):
+        self.have("/X/", "/Y/")
+        for check_first in (True, False):
+            for mine in ("/mine", "/X/F"):
+                for theirs in ("/theirs", "/Y/F"):
+                    with self.subTest(check_first=check_first, mine=mine, theirs=theirs):
+                        self.have("/F/", "/F/a", "/F/sub/", "/F/sub/b", "/F/c")
+                        self.rename("/F", mine)
+                        self.write(mine + "/a", b"changed")
+                        self.remove(mine + "/c")
+                        self.move_on_icloud("/F", theirs)
+                        self.cloud.add(theirs + "/new", THEIRS)
+                        if check_first:
+                            self.assertEqual(self.crawl()["conflicts"], 0)
+                            self.settle()
+                            self.assertIn(mine, self.cloud.tree())
+                        else:
+                            self.settle()
+                        files = {path.rpartition("/")[2]: body for path, body in self.cloud.tree().items() if body}
+                        self.assertEqual(files, {"a": b"changed", "b": b"/F/sub/b", "new": THEIRS})
+                        self.assertNotIn("upload", [what for what, _path in self.cloud.log])
+                        for path in [path for path in self.local() if path.endswith(("/mine", "/theirs", "/F", "F2"))]:
+                            self.remove(path)
+                        self.settle()
 
 
 class WrongClockTests(OtherDeviceTestCase):
@@ -622,6 +682,41 @@ class MovedFileTests(OtherDeviceTestCase):
         self.write("/a", b"mine again")
         self.assert_contents(b"/A/x", b"/b", b"mine again")
 
+    def test_checked_after_an_upload_whose_answer_got_lost(self):
+        self.write("/a", b"mine")
+        self.write("/b", b"mine too")
+        with patch.object(self.cloud, "commit", lambda command: (type(self.cloud).commit(self.cloud, command), 1 / 0)):
+            self.engine.sync_dirty_entries()
+        self.move_on_icloud("/a", "/B/a")
+        self.move_on_icloud("/b", "/c")
+        self.crawl()
+        self.settle()
+        self.assertEqual(self.cloud.tree(), {
+            "/A": None, "/A/x": b"/A/x", "/B": None, "/B/C": None, "/B/a": b"mine", "/c": b"mine too"})
+
+    def test_deleted_here_and_given_the_name_of_an_upload_whose_answer_got_lost(self):
+        self.write("/new", b"mine")
+        with patch.object(self.cloud, "commit", Mock(side_effect=ConnectionError("lost"))):
+            self.engine.sync_dirty_entries()
+        self.remove("/b")
+        self.cloud.change("/b", name="new", body=b"theirs, and longer")
+        self.crawl()
+        self.settle()
+        tree = self.cloud.tree()
+        self.assertEqual(tree.pop("/new"), b"theirs, and longer")
+        self.assertIn(b"mine", tree.values())
+
+    def test_excluded_folder_left_after_an_upload_whose_answer_got_lost(self):
+        self.write("/A/x", b"mine")
+        with patch.object(self.cloud, "commit", Mock(side_effect=ConnectionError("lost"))):
+            self.engine.sync_dirty_entries()
+        self.engine.exclude_paths = ["/hidden"]
+        self.cloud.change("/A", name="hidden")
+        self.crawl()
+        self.move_on_icloud("/hidden/x", "/B/x")
+        self.crawl()
+        self.assertIn("/B/x", self.local())
+
     def test_moved_to_a_folder_that_was_deleted(self):
         self.write("/a", b"mine")
         self.move_on_icloud("/a", "/B/C/a")
@@ -660,6 +755,37 @@ class BothChangedTests(OtherDeviceTestCase):
             self.change_on_icloud("/b")
             sync()
             self.assert_files({"/D/c": THEIRS, "/b": THEIRS})
+
+    def test_both_send_it_at_the_same_moment(self):
+        """Both looked at it before, and iCloud takes the last one. The other version isn't lost, either."""
+        commit = self.cloud.commit
+
+        def commit_both(command):
+            answer = commit(command)
+            self.change_on_icloud("/a", mtime=int(time.time()))
+            return answer
+
+        for sync in (self.crawl, lambda: self.engine._refresh_folders(["/"])):
+            with self.subTest(sync=sync):
+                self.write("/a", b"mine")
+                with patch.object(self.cloud, "commit", commit_both):
+                    self.engine.sync_dirty_entries()
+                sync()
+                self.settle()
+                copy = next(path for path in self.local() if path.startswith("/a.local-conflict"))
+                self.assert_files({"/a": THEIRS, copy: b"mine", "/b": b"/b"})
+                self.remove(copy)
+                self.settle()
+
+    def test_changed_there_after_it_was_sent(self):
+        """Only a version saved before that can be one that didn't know of it, if not long before."""
+        for seconds in (60, -3600):
+            with self.subTest(seconds=seconds):
+                self.write("/a", b"mine %d" % seconds)
+                self.engine.sync_dirty_entries()
+                self.change_on_icloud("/a", mtime=int(time.time()) + seconds)
+                self.crawl()
+                self.assert_files({"/a": THEIRS, "/b": b"/b"})
 
     def test_touched_here_and_changed_and_moved_there(self):
         for sync in self.each_order():

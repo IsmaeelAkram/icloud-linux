@@ -821,7 +821,7 @@ class RevalidateOnOpenTests(unittest.TestCase):
                 "remote_drivewsid": "file-1",
                 "remote_docwsid": "doc-1",
                 "remote_etag": "etag-1",
-                "remote_stamp": "3 1970-01-01T00:01:40Z",
+                "remote_stamp": "3 100",
                 "size": 3,
                 "mtime": 100,
                 "hydrated": True,
@@ -1172,6 +1172,7 @@ class LocalDesktopTrashTests(DesktopTestCase):
         self._add_entry("/a.txt")
         self.fs.rename("/a.txt", self.TRASH + "/files/a.txt")
         node = Mock()
+        node.move_to_trash.return_value = {"items": [{"status": "OK", "etag": "2"}]}
         self.engine._node_from_entry = Mock(return_value=node)
 
         self.engine.sync_dirty_entries()
@@ -1349,7 +1350,7 @@ class LocalDesktopTrashTests(DesktopTestCase):
 
         def node_for(entry):
             node = Mock(data={"drivewsid": entry["remote_drivewsid"]})
-            node.move_to_trash.side_effect = during
+            node.move_to_trash.side_effect = lambda: (during(), {"items": [{"status": "OK", "etag": "2"}]})[1]
             nodes.append(entry["path"])
             return node
 
@@ -1677,7 +1678,7 @@ class PendingMoveTests(DesktopTestCase):
                     self.state.remove_subtree(path)
                     self.mirror.remove_tree(path)
 
-    def test_folder_moved_both_here_and_elsewhere_is_still_a_conflict(self):
+    def test_folder_moved_both_here_and_elsewhere_is_no_conflict(self):
         self._add_entry("/proj", "folder")
         self.fs.rename("/proj", "/mine")
         entry = self.state.get_entry("/mine")
@@ -1685,7 +1686,9 @@ class PendingMoveTests(DesktopTestCase):
 
         applied = self.engine._apply_listed(listed, int(time.time()) + 5)
 
-        self.assertEqual(applied["conflicts"], 1)
+        self.assertEqual(applied["conflicts"], 0)
+        entry = self.state.get_entry("/mine")
+        self.assertEqual((entry["synced_path"], entry["dirty"]), ("/theirs", 1))
 
     def test_file_moved_here_and_edited_elsewhere_is_still_a_conflict(self):
         self._add_entry("/a.txt")

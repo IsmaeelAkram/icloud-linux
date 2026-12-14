@@ -3,6 +3,7 @@ import time
 from unittest.mock import Mock
 
 import test_crawl_safety
+from driver import ROOT_DRIVEWSID
 
 
 def meta(path, remote_id, entry_type="file", size=3, etag="etag-1"):
@@ -25,9 +26,10 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
     def setUp(self):
         super().setUp()
         self.node = Mock()
+        self.node.move_to_trash.return_value = {"items": [{"status": "OK", "etag": "2"}]}
         self.engine._node_from_entry = Mock(return_value=self.node)
         self.engine._ensure_remote_parent = Mock(
-            return_value=Mock(data={"zone": "zone"}, get_children=Mock(return_value=[]))
+            return_value=Mock(data={"zone": "zone", "drivewsid": ROOT_DRIVEWSID}, get_children=Mock(return_value=[]))
         )
 
     def apply(self, *metas, started=None):
@@ -39,7 +41,7 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
 
     def upload(self, path, new_id, size=7):
         self.engine._current_item = Mock(return_value=None)  # It was deleted.
-        self.engine._send_contents = Mock(return_value=("doc", {}))
+        self.engine._send_contents = Mock(return_value=("doc", {}, {}))
         self.engine._commit = Mock(return_value=meta(path, new_id, size=size, etag="etag-2"))
         self.engine._sync_file(self.state.get_entry(path))
 

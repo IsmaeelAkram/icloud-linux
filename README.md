@@ -261,13 +261,13 @@ A file is uploaded once the program that writes it has closed it or has not writ
 
 If iCloud refuses a change, for example because the storage is full, it is sent again in the next upload pass, and then after 1, 2, 4 and so on up to 60 minutes. When iCloud answers that there were too many requests, uploads pause, or background downloads if it was one of those, for a minute at first and for up to half an hour if that goes on. What was refused that way, or ended with a network error, is sent again after everything else. `icloudctl sync` sends everything at once.
 
-If the file was changed on another device since the last check, both versions are kept: yours gets `.local-conflict-<time>` added to its name.
+If the file was changed on another device since the last check, both versions are kept: yours gets `.local-conflict-<time>` added to its name. That also holds if two computers with this driver save it at the same moment. If a file or folder was renamed or moved on both, the name and place that it got here are kept.
 
 If another device has used a name that you give to a file here, and that wasn't noticed yet, iCloud adds a number to the name of yours (`report 2.pdf`). The next check gives it that name here too, and adds the other file.
 
 ## Deleting Files And The Trash
 
-Deletes made through the mount (`rm`, Shift+Delete, or "Move to Trash" in a file manager) are sent to iCloud Drive's **Recently Deleted**, the same place deletes from a Mac or iCloud.com go. They can be recovered there for about 30 days. If a folder's name was used again before its delete was sent, for example by a folder you moved some of its contents to, you may find it there as `name (replaced <date>)`.
+Deletes made through the mount (`rm`, Shift+Delete, or "Move to Trash" in a file manager) are sent to iCloud Drive's **Recently Deleted**, the same place deletes from a Mac or iCloud.com go. They can be recovered there for about 30 days. What another device has added to a folder goes there with it, also if that wasn't noticed here yet. If a folder's name was used again before its delete was sent, for example by a folder you moved some of its contents to, you may find it there as `name (replaced <date>)`.
 
 File managers such as GNOME Files, Dolphin and Thunar keep their trash in a `.Trash-<uid>` (or `.Trash`) folder at the top of the mount. That folder is **local-only**:
 

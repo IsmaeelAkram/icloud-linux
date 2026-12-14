@@ -5,6 +5,7 @@ import os
 import runpy
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -44,6 +45,24 @@ class ReadingTests(PlaceholderTestCase):
         self.assertEqual(self.fs.read("/c", 100, 0), b"/a")
         self.assertEqual(self.read("/b"), b"/b")
         self.assert_everywhere({"/b": b"/b", "/c": b"/a"})
+
+    def test_listed_without_a_size(self):
+        """That doesn't mean that it is empty."""
+        for path, body in (("/a", b"contents"), ("/empty", b"")):
+            with self.subTest(path=path):
+                self.cloud.without_size.add(self.cloud.add(path, body))
+                self.check()
+                self.assertFalse(self.is_downloaded(path))
+                self.assertEqual(self.check()["changed"], 0)
+                self.assertEqual(self.read(path), body)
+                self.assertEqual(self.check()["changed"], 0)
+                # Older versions took it for empty.
+                self.mirror.write_atomic_bytes(path, b"")
+                self.state.upsert_entry({**self.state.get_entry(path), "size": 0, "remote_stamp": None})
+                self.check()
+                self.assertEqual(self.read(path), body)
+                self.write(path, b"mine, " + body)
+        self.assert_everywhere({"/a": b"mine, contents", "/empty": b"mine, "})
 
     def test_emptied_on_icloud(self):
         """iCloud doesn't send the contents of an empty file, and pyicloud asks for something else that it refuses."""
@@ -193,7 +212,7 @@ class ChangedElsewhereTests(PlaceholderTestCase):
             return Mock(iter_content=lambda size: iter([old]))
 
         self.cloud.get_file = change_first
-        self.engine.sync_dirty_entries()
+        self.engine.ensure_local_file("/b")
         self.engine.sync_dirty_entries()
         self.crawl()
         self.assertIn(b"theirs, and longer", self.cloud.tree().values())
@@ -230,16 +249,10 @@ class ChangedElsewhereTests(PlaceholderTestCase):
         self.rename("/A", "/B")
         self.rename("/moved", "/B/moved")
         self.cloud.change("/A", name="C")
-        self.check()
-        for _ in range(2):
-            self.engine.sync_dirty_entries()
-            self.crawl()
-        self.assertEqual(self.cloud.tree(), self.local())
-        copy = next(path for path in self.cloud.tree() if path.startswith("/B.local-conflict-"))
-        self.assertEqual(self.cloud.tree(), {
-            copy: None, copy + "/here": b"/A/here", copy + "/moved": b"/moved",
-            "/C": None, "/C/here": b"/A/here", "/C/there": b"/A/there",
-        })
+        self.engine._apply_remote_snapshot(self.engine._crawl_remote_snapshot(), crawl_started_at=int(time.time()) + 60)
+        self.assertFalse(self.is_downloaded("/B/there"))
+        self.assert_everywhere({"/B": None, "/B/here": b"/A/here", "/B/moved": b"/moved", "/B/there": b"/A/there"})
+        self.assertNotIn("upload", [what for what, _path in self.cloud.log])
 
     def test_moved_out_of_a_deleted_folder_and_changed_on_icloud(self):
         self.have_placeholders("/A/", "/A/x")

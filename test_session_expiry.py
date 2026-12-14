@@ -410,7 +410,8 @@ class UploadSessionTests(SessionTestCase):
         self.engine._ensure_remote_parent = Mock(
             return_value=Mock(data={"zone": "zone"}, get_children=Mock(return_value=[]))
         )
-        self.engine._send_contents = Mock(return_value=("doc", {}))
+        self.engine._send_contents = Mock(return_value=("doc", {}, {}))
+        self.engine._check_still_there = Mock()
         self.engine._commit = Mock(return_value={"remote_drivewsid": "file-1"})
 
         self.engine._sync_file(self.state.get_entry("/docs/a.txt"))
