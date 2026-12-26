@@ -35,7 +35,28 @@ ensure_dirs() {
   mkdir -p "$CONFIG_DIR" "$STATE_DIR" "$CACHE_DIR" "$SERVICE_DIR"
 }
 
+check_build_deps() {
+  # fuse-python is built from source (see requirements.txt), which needs a C
+  # compiler, the Python headers, and the libfuse2 headers.
+  local missing=()
+  command -v gcc >/dev/null 2>&1 || missing+=("gcc")
+  local inc
+  inc="$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))' 2>/dev/null || true)"
+  [[ -n "$inc" && -f "$inc/Python.h" ]] || missing+=("Python headers (Python.h)")
+  [[ -f /usr/include/fuse/fuse.h ]] || missing+=("libfuse2 headers (fuse/fuse.h)")
+  if (( ${#missing[@]} )); then
+    echo "Missing build dependencies needed to compile fuse-python:"
+    printf '  - %s\n' "${missing[@]}"
+    echo "Debian/Ubuntu: sudo apt-get install -y gcc python3-dev libfuse-dev pkg-config"
+    echo "Fedora:        sudo dnf install gcc python3-devel fuse-devel pkgconf-pkg-config"
+    exit 1
+  fi
+}
+
 ensure_venv() {
+  if ! "$REPO_DIR/.venv/bin/python" -c 'import fuse' >/dev/null 2>&1; then
+    check_build_deps
+  fi
   if [[ ! -x "$REPO_DIR/.venv/bin/python" ]]; then
     echo "Creating virtualenv..."
     python3 -m venv "$REPO_DIR/.venv"
@@ -60,6 +81,10 @@ write_service() {
   driver_py_q="$(systemd_quote_arg "$driver_py")"
   config_file_q="$(systemd_quote_arg "$CONFIG_FILE")"
   mount_dir_q="$(systemd_quote_arg "$mount_dir")"
+  # Only unmount when something is actually mounted: a bare fusermount exits 1
+  # on an unmounted dir, which systemctl status reports as a FAILURE line even
+  # though the '-' prefix makes it non-fatal. '\$\$0' reaches sh as '\$0'.
+  local unmount_cmd="/bin/sh -c 'if /usr/bin/mountpoint -q \"\$\$0\"; then exec /usr/bin/fusermount -uz \"\$\$0\"; fi' $mount_dir_q"
   cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=iCloud Linux FUSE filesystem (user)
@@ -68,14 +93,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=-/usr/bin/fusermount -uz $mount_dir_q
-ExecStop=-/usr/bin/fusermount -uz $mount_dir_q
+ExecStartPre=-$unmount_cmd
+ExecStop=-$unmount_cmd
 ExecStart=$python_bin_q $driver_py_q -f -c $config_file_q $mount_dir_q
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=10
 KillMode=control-group
-ExecStopPost=-/usr/bin/fusermount -uz $mount_dir_q
+ExecStopPost=-$unmount_cmd
 Environment=ICLOUD_LOG_PATH=%h/.local/state/icloud-linux/icloud.log
 
 [Install]

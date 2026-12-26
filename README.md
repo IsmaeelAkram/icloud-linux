@@ -58,7 +58,7 @@ You need:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y fuse libfuse-dev pkg-config python3-venv
+sudo apt-get install -y fuse libfuse-dev pkg-config python3-venv python3-dev gcc
 ```
 
 ### Fedora
