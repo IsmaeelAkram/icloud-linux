@@ -32,6 +32,9 @@ cookie_dir: "~/.config/icloud-linux/cookies"
 # Paths to exclude from hydration and synchronization (deny-list, evaluated
 # before sync_paths). Matching paths will have stubs created but file contents
 # will never be downloaded, uploaded, renamed, or deleted through the mount.
+# Excluded folders are also not descended into by the remote metadata crawl,
+# so excluding large trees (backups, .git, node_modules, ...) speeds up refresh.
+# Their existing local stubs are kept rather than treated as remotely deleted.
 # Useful for carving large subdirectories out of a sync_path.
 #
 # Example: hydrate all of /Downloads except the huge Michael Priority folder:
