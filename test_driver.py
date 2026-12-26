@@ -717,6 +717,120 @@ class SyncEngineStartupTests(unittest.TestCase):
         self.assertEqual(upload_state["prefix"], b"hello")
 
 
+def _folder_node(name, drivewsid, children=None):
+    node = Mock()
+    node.name = name
+    node.data = {
+        "type": "FOLDER",
+        "drivewsid": drivewsid,
+        "docwsid": f"doc-{drivewsid}",
+        "etag": "etag",
+        "zone": "zone-1",
+        "dateModified": "2026-04-06T00:00:00Z",
+    }
+    node.get_children.return_value = children or []
+    return node
+
+
+def _file_node(name, drivewsid):
+    node = Mock()
+    node.name = name
+    node.data = {
+        "type": "FILE",
+        "drivewsid": drivewsid,
+        "docwsid": f"doc-{drivewsid}",
+        "etag": "etag",
+        "zone": "zone-1",
+        "size": 3,
+        "dateModified": "2026-04-06T00:00:00Z",
+    }
+    return node
+
+
+class CrawlRobustnessTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="icloud-linux-test-")
+        self.mirror = LocalMirror(self.root)
+        self.state = SyncState(os.path.join(self.root, "state.sqlite3"))
+        api = Mock()
+        api.drive.root = Mock()
+        self.engine = ICloudSyncEngine(api, self.mirror, self.state, Mock())
+        self.release = threading.Event()
+
+    def tearDown(self):
+        self.release.set()
+        self.engine.shutdown()
+        shutil.rmtree(self.root)
+
+    def _add_clean_remote_file(self, path, remote_id):
+        self.mirror.ensure_dir(os.path.dirname(path))
+        self.mirror.write(path, b"content", 0)
+        self.state.upsert_entry(
+            {
+                "path": path,
+                "type": "file",
+                "parent_path": os.path.dirname(path) or "/",
+                "remote_drivewsid": remote_id,
+                "size": 7,
+                "mtime": 123,
+                "hydrated": True,
+                "dirty": False,
+                "tombstone": False,
+                "last_synced_at": 100,
+                "synced_path": path,
+            }
+        )
+
+    def test_hung_folder_does_not_block_remaining_folders(self):
+        hung = _folder_node("hung", "folder-hung")
+        hung.get_children.side_effect = lambda *_: self.release.wait(10) or []
+        ok = _folder_node("ok", "folder-ok", [_file_node("a.txt", "file-a")])
+        root = Mock()
+        root.get_children.return_value = [hung, ok]
+        self.engine.api.drive.root = root
+        self.engine.crawl_folder_timeout_seconds = 0.2
+
+        snapshot = self.engine._crawl_remote_snapshot()
+
+        self.assertIn("file-a", snapshot)
+        self.assertEqual(self.engine.last_crawl_unscanned_paths, {"/hung"})
+
+    def test_crawl_lists_but_does_not_descend_into_excluded_paths(self):
+        excluded = _folder_node("Backup", "folder-backup", [_file_node("x.bin", "file-x")])
+        kept = _folder_node("Documents", "folder-docs", [_file_node("d.txt", "file-d")])
+        root = Mock()
+        root.get_children.return_value = [excluded, kept]
+        self.engine.api.drive.root = root
+        self.engine.exclude_paths = ["/Backup"]
+
+        snapshot = self.engine._crawl_remote_snapshot()
+
+        self.assertIn("folder-backup", snapshot)
+        self.assertNotIn("file-x", snapshot)
+        self.assertIn("file-d", snapshot)
+        excluded.get_children.assert_not_called()
+        self.assertEqual(self.engine.last_crawl_unscanned_paths, {"/Backup"})
+
+    def test_snapshot_keeps_entries_under_unscanned_folders(self):
+        self._add_clean_remote_file("/Backup/old.bin", "remote-old")
+        self._add_clean_remote_file("/Docs/gone.txt", "remote-gone")
+
+        self.engine._apply_remote_snapshot(
+            {}, crawl_started_at=200, unscanned_paths={"/Backup"}
+        )
+
+        self.assertIsNotNone(self.state.get_entry("/Backup/old.bin"))
+        self.assertTrue(self.mirror.exists("/Backup/old.bin"))
+        self.assertIsNone(self.state.get_entry("/Docs/gone.txt"))
+
+    def test_snapshot_removes_nothing_when_root_was_not_enumerated(self):
+        self._add_clean_remote_file("/Docs/keep.txt", "remote-keep")
+
+        self.engine._apply_remote_snapshot({}, crawl_started_at=200, unscanned_paths={"/"})
+
+        self.assertIsNotNone(self.state.get_entry("/Docs/keep.txt"))
+
+
 class ICloudFSPathPolicyTests(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="icloud-linux-test-")

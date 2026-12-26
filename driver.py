@@ -961,75 +961,116 @@ class ICloudSyncEngine:
             self.state.mark_hydrated(path, checksum, stats.st_size, int(stats.st_mtime))
             self._log_sync("hydrate-complete", level=logging.INFO, path=path, source="remote", size=stats.st_size)
 
+    # Seconds to wait for one folder listing before skipping it.
+    crawl_folder_timeout_seconds = 60
+
     def _crawl_remote_snapshot(self):
+        """Crawl remote metadata and return a ``{drivewsid: meta}`` snapshot.
+
+        Folders whose contents were not enumerated (timed out, failed, or
+        deliberately skipped via ``exclude_paths``/``sync_paths``) are recorded
+        in ``self.last_crawl_unscanned_paths`` so that the snapshot can be
+        applied without treating their descendants as deleted remotely.
+        """
         self.logger.info("Starting remote metadata crawl")
         snapshot = {}
+        unscanned = set()
+        self.last_crawl_unscanned_paths = unscanned
         queue = deque()
         root = self.api.drive.root
         queue.append((root, "/"))
         started_at = time.time()
         last_progress_log = started_at
         scanned_folders = 0
-        _crawl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
-        FOLDER_TIMEOUT = 60  # seconds per folder before giving up
+        FOLDER_TIMEOUT = self.crawl_folder_timeout_seconds
 
-        while queue:
-            node, path = queue.popleft()
-            scanned_folders += 1
-            try:
-                future = _crawl_executor.submit(node.get_children, True)
-                children = future.result(timeout=FOLDER_TIMEOUT)
-            except TimeoutError:
-                self.logger.warning(
-                    "Timed out enumerating %s after %ss — skipping folder", path, FOLDER_TIMEOUT
-                )
-                continue
-            except Exception as exc:
-                self.logger.error("Failed to enumerate %s: %s", path, exc)
-                continue
+        def new_executor():
+            return ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
 
-            for child in children:
-                child_path = "/" + child.name if path == "/" else path.rstrip("/") + "/" + child.name
-                meta = self._node_to_meta(child, child_path)
-                snapshot[meta["remote_drivewsid"]] = meta
-                if self._is_directory_type(meta["type"]):
-                    # If sync_paths is set, only recurse into directories that are
-                    # on the path to or inside a sync_path. This avoids crawling
-                    # the entire iCloud Drive when only /Downloads is needed.
-                    if self.sync_paths is not None:
-                        should_recurse = False
-                        for sp in self.sync_paths:
-                            sp = sp.rstrip("/")
-                            cp = child_path.rstrip("/")
-                            # Recurse if child is a prefix of sync_path (ancestor)
-                            # or if child is inside sync_path (descendant)
-                            if sp.startswith(cp + "/") or sp == cp or cp.startswith(sp + "/"):
-                                should_recurse = True
-                                break
-                        if not should_recurse:
+        crawl_executor = new_executor()
+        try:
+            while queue:
+                node, path = queue.popleft()
+                scanned_folders += 1
+                future = crawl_executor.submit(node.get_children, True)
+                try:
+                    children = future.result(timeout=FOLDER_TIMEOUT)
+                except TimeoutError:
+                    self.logger.warning(
+                        "Timed out enumerating %s after %ss — skipping folder", path, FOLDER_TIMEOUT
+                    )
+                    unscanned.add(path)
+                    # The single worker thread is still stuck in the hung
+                    # request. Abandon it and use a fresh executor, otherwise
+                    # every remaining folder queues behind it and times out too.
+                    future.cancel()
+                    crawl_executor.shutdown(wait=False)
+                    crawl_executor = new_executor()
+                    continue
+                except Exception as exc:
+                    self.logger.error("Failed to enumerate %s: %s", path, exc)
+                    unscanned.add(path)
+                    continue
+
+                for child in children:
+                    child_path = "/" + child.name if path == "/" else path.rstrip("/") + "/" + child.name
+                    meta = self._node_to_meta(child, child_path)
+                    snapshot[meta["remote_drivewsid"]] = meta
+                    if self._is_directory_type(meta["type"]):
+                        if not self._should_crawl_into(child_path):
+                            unscanned.add(normalize_icloud_path(child_path))
                             continue
-                    queue.append((child, child_path))
+                        queue.append((child, child_path))
 
-            now = time.time()
-            if scanned_folders == 1 or scanned_folders % 25 == 0 or now - last_progress_log >= 5:
-                self.logger.info(
-                    "Remote metadata crawl progress: %s folders scanned, %s entries discovered, %s folders queued",
-                    scanned_folders,
-                    len(snapshot),
-                    len(queue),
-                )
-                last_progress_log = now
+                now = time.time()
+                if scanned_folders == 1 or scanned_folders % 25 == 0 or now - last_progress_log >= 5:
+                    self.logger.info(
+                        "Remote metadata crawl progress: %s folders scanned, %s entries discovered, %s folders queued",
+                        scanned_folders,
+                        len(snapshot),
+                        len(queue),
+                    )
+                    last_progress_log = now
+        finally:
+            crawl_executor.shutdown(wait=False)
 
         self.logger.info(
-            "Remote metadata crawl complete: %s entries across %s folders in %.1fs",
+            "Remote metadata crawl complete: %s entries across %s folders in %.1fs (%s folders not enumerated)",
             len(snapshot),
             scanned_folders,
             time.time() - started_at,
+            len(unscanned),
         )
         return snapshot
 
-    def _apply_remote_snapshot(self, snapshot, crawl_started_at=None):
+    def _should_crawl_into(self, path):
+        """Return whether the metadata crawl should enumerate a directory.
+
+        Excluded directories are listed (so they appear as stubs) but not
+        descended into. With ``sync_paths`` set, only directories that are
+        ancestors of, or inside, a sync path are descended into.
+        """
+        cp = normalize_icloud_path(path)
+        for prefix in self.exclude_paths:
+            if prefix == "/" or cp == prefix or cp.startswith(prefix + "/"):
+                return False
+        if self.sync_paths is None:
+            return True
+        for sp in self.sync_paths:
+            if sp == "/" or sp == cp or sp.startswith(cp + "/") or cp.startswith(sp + "/"):
+                return True
+        return False
+
+    def _apply_remote_snapshot(self, snapshot, crawl_started_at=None, unscanned_paths=None):
         remote_ids = set(snapshot.keys())
+        unscanned_paths = [normalize_icloud_path(p) for p in (unscanned_paths or ())]
+
+        def under_unscanned(path):
+            path = normalize_icloud_path(path)
+            return any(
+                prefix == "/" or path.startswith(prefix + "/")
+                for prefix in unscanned_paths
+            )
 
         for meta in snapshot.values():
             existing = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
@@ -1052,6 +1093,10 @@ class ICloudSyncEngine:
         for entry in self.state.list_entries():
             remote_id = entry["remote_drivewsid"]
             if not remote_id or remote_id in remote_ids:
+                continue
+            if under_unscanned(entry["path"]):
+                # Its parent folder was not enumerated this crawl, so absence
+                # from the snapshot says nothing about whether it still exists.
                 continue
             if entry["dirty"]:
                 self.logger.warning("Remote deleted dirty path %s; keeping local copy for upload", entry["path"])
@@ -1309,7 +1354,11 @@ class ICloudSyncEngine:
             self._log_sync("refresh-start", reason=reason)
             crawl_started_at = int(time.time())
             snapshot = self._crawl_remote_snapshot()
-            self._apply_remote_snapshot(snapshot, crawl_started_at=crawl_started_at)
+            self._apply_remote_snapshot(
+                snapshot,
+                crawl_started_at=crawl_started_at,
+                unscanned_paths=getattr(self, "last_crawl_unscanned_paths", None),
+            )
             self._log_sync("refresh-complete", reason=reason)
         except Exception as exc:
             self.logger.error("Remote refresh failed (%s): %s", reason, exc)
